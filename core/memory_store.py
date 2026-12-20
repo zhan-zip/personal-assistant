@@ -21,6 +21,13 @@ logger = logging.getLogger("memory_store")
 DB_FILE = "memory.db"
 
 _SCHEMA = """
+CREATE TABLE IF NOT EXISTS plans (
+    owner TEXT PRIMARY KEY,
+    status TEXT NOT NULL,
+    plan_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS messages (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     session_id TEXT NOT NULL,
@@ -76,6 +83,27 @@ class MemoryStore:
         await self._conn.execute("PRAGMA journal_mode=WAL")
         await self._conn.executescript(_SCHEMA)
         await self._conn.commit()
+
+    async def save_plan(self, plan):
+        db = self._require_conn()
+        await db.execute(
+            "INSERT OR REPLACE INTO plans VALUES (?, ?, ?, strftime('%Y-%m-%d %H:%M:%f','now'))",
+            (plan["owner"], plan["status"], json.dumps(plan, ensure_ascii=False)))
+        await db.commit()
+
+    async def interrupt_plans(self):
+        db = self._require_conn()
+        await db.execute("UPDATE plans SET status='interrupted' WHERE status='running'")
+        await db.commit()
+
+    async def load_plan(self, owner):
+        async with self._require_conn().execute(
+                "SELECT status,plan_json FROM plans WHERE owner=?", (owner,)) as cursor:
+            row = await cursor.fetchone()
+        if row:
+            plan = json.loads(row[1])
+            plan["status"] = row[0]
+            return plan
 
     async def close(self):
         if self._conn is not None:

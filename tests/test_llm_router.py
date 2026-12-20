@@ -14,6 +14,10 @@ import os
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 import bot  # 按 bot.py 的正确导入顺序初始化包图, 避免 llm↔core 循环导入
+import tempfile
+from pathlib import Path
+from unittest.mock import patch
+
 from llm.llm import LLMClient
 
 
@@ -130,4 +134,5 @@ async def main():
 
 
 if __name__ == "__main__":
-    asyncio.run(main())
+    with tempfile.TemporaryDirectory() as tmp, patch("llm.llm.USAGE_FILE", Path(tmp) / "usage.jsonl"):
+        asyncio.run(main())

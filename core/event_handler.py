@@ -377,6 +377,7 @@ class EventHandler:
     # ── 主入口: 处理聊天消息 (统一 Message) ───────
     async def handle_message(self, message: "Message"):
         """收到一条统一 Message（QQ/网页等任何协议）"""
+        self._record_event_for_diag(message.raw)
         user_id = message.user_id
         group_id = message.group_id
         message_id = message.message_id
@@ -401,7 +402,8 @@ class EventHandler:
             return
 
         # 去重
-        if self.is_duplicate(user_id, text or message.raw.get("raw_message", ""), message_id):
+        if self.is_duplicate(message.session_id, text or message.raw.get("raw_message", ""),
+                             f"{message.session_id}:{message_id}" if message_id else None):
             return
 
         # 注册新好友 (仅 OneBot 私聊; 网页无"好友"概念)
@@ -427,7 +429,7 @@ class EventHandler:
                 pass
 
         # 投递到主流程
-        asyncio.create_task(self.bot.message_processor.process(message))
+        await self.bot.message_processor.process(message)
 
     # ── 主入口: 处理非消息事件 (notice/meta) ───────
     async def handle_event(self, event: Dict):

@@ -9,7 +9,7 @@ connection:
   # qq-agent 环境是 mcp 2.0.0, stdio 子进程协议互通, 版本无需一致
   command: "E:/Scoop/apps/python/current/Scripts/mso.exe"
   args: ["mcp"]
-  cwd: "D:/Desktop/软著/new-model-switch-optimize"   # 它的 config/ 与 data/ 相对路径都基于项目根
+  cwd: "D:/Desktop/test/model-switch-optimize"   # 已从软著中文路径迁出 (2026-11-26), config/ 与 data/ 相对路径基于项目根
   env: {}
 tool_prefix: "mso"                 # 工具命名空间: mso.choose_model / mso.model_health
 auto_connect: true

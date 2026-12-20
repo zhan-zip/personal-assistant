@@ -61,6 +61,9 @@ class CommandHandler:
         if message.startswith("#状态") or message.startswith("#status") or message.startswith("#stats"):
             return self._stats_text()
 
+        if message.startswith("#模型") or message.startswith("#model"):
+            return await self._models(message)
+
         if message.startswith("#主动") or message.startswith("#proactive"):
             return self._proactive(user_id, message)
 
@@ -128,6 +131,8 @@ class CommandHandler:
 #时间 / #time — 当前北京时间
 #历史 / #history — 最近对话记录
 #状态 / #status / #stats — 接收层统计
+#任务 <内容> / 查询 / 取消 / 恢复 — 后台任务
+#模型 列表 / 刷新 / 切换 <序号或模型名> — 对话模型
 #白名单 / #whitelist — 白名单状态
 #查 <QQ号> — 查询用户资料
 
@@ -355,3 +360,46 @@ class CommandHandler:
         else:
             args_raw = message[len("#proactive"):].strip()
         return self.bot._handle_proactive_command(user_id, args_raw)
+
+    # ── 模型池管理 ─────────────────────────────────
+    async def _models(self, message: str) -> str:
+        """#模型 [列表/刷新/切换 <序号|模型名>]"""
+        routing = self.bot.config["llm"].get("routing", {}) or {}
+        chain = routing.get("fallback_chain") or []
+        default = routing.get("default", "")
+
+        parts = message.split(maxsplit=2)
+        sub = parts[1] if len(parts) > 1 else "列表"
+
+        if sub == "刷新":
+            if not self.bot._sync_model_pool():
+                return "刷新失败，保留原模型池，请检查清单和密钥。"
+            routing = self.bot.config["llm"].get("routing", {}) or {}
+            chain = routing.get("fallback_chain") or []
+            default = routing.get("default", "")
+            if not chain:
+                return "[模型] 刷新完成, 但 mso 清单无可用条目 (key 未配置或清单为空)"
+
+        if sub == "切换":
+            arg = parts[2].strip() if len(parts) > 2 else ""
+            if not arg:
+                return "用法: #模型 切换 <序号或模型名>"
+            if arg.isdigit() and 0 <= int(arg) < len(chain):
+                target = chain[int(arg)]
+            else:
+                matches = [r for r in chain if arg in (r, r.split(".", 2)[-1])]
+                if len(matches) != 1:
+                    return (f"匹配到 {len(matches)} 个: {matches}" if matches
+                            else f"找不到模型: {arg}")
+                target = matches[0]
+            if routing.get("reasoner") == routing.get("default"):
+                routing["reasoner"] = target
+            routing["default"] = target
+            return f"✅ 已切换默认模型: {target} (即时生效, 无需重启)"
+
+        if not chain:
+            return "模型池为空 (mso 清单无可用条目)"
+        lines = ["模型池 (mso 清单生成):"]
+        lines += [f"{'▶' if r == default else ' '}{i}. {r}" for i, r in enumerate(chain)]
+        lines.append("\n#模型 刷新 → 重新同步清单 | #模型 切换 <序号> → 换默认")
+        return "\n".join(lines)

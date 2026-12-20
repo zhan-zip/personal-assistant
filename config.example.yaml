@@ -62,6 +62,12 @@ proactive:
   max_daily_proactive_per_user: 2
   friend_settings_file: "./proactive_friends.json"
   scheduled_tasks: []
+  # 启用时将上方空列表改为下列列表，并填写接收者
+  # - time: "08:00"
+  #   task_type: ai_news
+  #   target: 0
+  #   enabled: false
+  #   keywords: ["AI 最新资讯 大模型", "人工智能 今日 新模型发布"]
   # 示例定时任务（默认全部 disabled，按需启用）
   # - time: "08:00"
   #   target: <QQ号>
@@ -71,6 +77,7 @@ proactive:
 
 vision:
   enabled: true
+  direct: true  # 主模型具备视觉能力时优先使用
   api_key: ""  # 从 .env 的 VISION_API_KEY 加载
   base_url: ""  # 从 .env 的 VISION_BASE_URL 加载
   model: ""  # 从 .env 的 VISION_MODEL 加载
@@ -78,6 +85,7 @@ vision:
   download_via_napcat: true
 
 search:
+  prefer_deepseek: true  # 优先使用 DEEPSEEK_SEARCH_API_KEY，未设置时读取 DEEPSEEK_API_KEY
   enabled: true
   api_key: ""  # 从 .env 的 SEARCH_API_KEY 加载
   base_url: "https://api.bochaai.com/v1/web-search"

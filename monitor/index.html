@@ -1,0 +1,349 @@
+<!DOCTYPE html>
+<html lang="zh">
+<head>
+<meta charset="utf-8">
+<title>模型监控与管理</title>
+<style>
+/* token 复制自 frontend-skill/skills/ui-style/assets/tokens.css（唯一数值来源，禁止裸值） */
+:root{
+  --color-primary:#404e5b;
+  --color-accent:#5a7d9a;
+  --color-soft:#8fa0b8;
+  --color-text:#4e5e6b;
+  --color-text-secondary:#6c7c8c;
+  --color-bg:#ffffff;
+  --color-bg-soft:#f0f4f8;
+  --color-border:#948f8c;
+  --color-code-bg:#f8f8f8;
+  --color-danger:#dc2626;
+  --alpha-hover:0.15;
+  --font-heading:'Noto Serif SC','Source Han Serif SC','思源宋体','SimSun',Georgia,serif;
+  --font-body:'Inter','Source Han Sans SC','思源黑体',-apple-system,BlinkMacSystemFont,sans-serif;
+  --font-mono:Courier,'Courier New',monospace;
+  --weight-regular:400;
+  --weight-medium:500;
+  --weight-semibold:600;
+  --font-size-xs:0.9rem;
+  --font-size-sm:1rem;
+  --font-size-md:1.125rem;
+  --font-size-label:1.4rem;
+  --font-size-h3:1.8rem;
+  --tracking-wide:1px;
+  --tracking-wider:2px;
+  --leading-body:1.6;
+  --space-1:0.2rem;
+  --space-2:0.5rem;
+  --space-3:0.8rem;
+  --space-4:1rem;
+  --space-5:1.2rem;
+  --space-6:2rem;
+  --radius-none:0;
+  --shadow-sm:0 2px 8px rgba(148,143,140,0.15);
+  --duration-fast:0.2s;
+  --duration-normal:0.3s;
+}
+body{font-family:var(--font-body);font-size:var(--font-size-md);line-height:var(--leading-body);letter-spacing:var(--tracking-wide);max-width:72rem;margin:var(--space-4) auto;padding:0 var(--space-4);background:var(--color-bg);color:var(--color-text)}
+h1{font-family:var(--font-heading);font-size:var(--font-size-h3);font-weight:var(--weight-regular);color:var(--color-primary)}
+h2{font-family:var(--font-heading);font-size:var(--font-size-label);font-weight:var(--weight-regular);color:var(--color-primary);letter-spacing:var(--tracking-wider);margin:var(--space-6) 0 var(--space-3)}
+.card{background:var(--color-bg);box-shadow:var(--shadow-sm);border-radius:var(--radius-none);padding:var(--space-5);margin-top:var(--space-3);overflow:auto}
+table{border-collapse:collapse;width:100%;font-size:var(--font-size-sm);line-height:1.5}
+th,td{padding:var(--space-2) var(--space-3);text-align:left;vertical-align:middle}
+th{font-weight:var(--weight-semibold);color:var(--color-primary);border-bottom:1px solid var(--color-border)}
+td{border-bottom:1px solid var(--color-border)}
+td code{word-break:break-all}
+tr:hover td{background:color-mix(in srgb,var(--color-soft) calc(var(--alpha-hover)*100%),var(--color-bg))}
+td.prof{max-width:24em;font-size:var(--font-size-xs);color:var(--color-text);word-break:break-all}
+td.caps{max-width:14em}
+.ok{color:var(--color-primary);font-weight:var(--weight-medium)}
+.bad{color:var(--color-text);font-weight:var(--weight-medium)}
+#msg .bad{display:inline-block;background:var(--color-bg-soft);color:var(--color-text);padding:var(--space-1) var(--space-3)}
+.muted{color:var(--color-text-secondary)}
+button{padding:var(--space-1) var(--space-4);border:1px solid var(--color-border);border-radius:var(--radius-none);background:var(--color-bg);color:var(--color-text);cursor:pointer;font-size:var(--font-size-sm);font-family:var(--font-body);white-space:nowrap;transition:background var(--duration-fast),color var(--duration-fast),border-color var(--duration-fast)}
+button:hover{background:var(--color-bg-soft)}
+button:disabled{opacity:0.5;cursor:not-allowed}
+button:focus-visible{outline:2px solid var(--color-accent);outline-offset:2px}
+button.primary{background:var(--color-primary);border-color:var(--color-primary);color:var(--color-bg)}
+button.primary:hover{background:var(--color-accent);border-color:var(--color-accent)}
+button.danger{color:var(--color-danger);border-color:var(--color-danger)}
+button.danger:hover{background:var(--color-danger);color:var(--color-bg)}
+#head h1{font-family:var(--font-heading);font-size:var(--font-size-h3);font-weight:var(--weight-regular);color:var(--color-primary);text-align:center;margin:var(--space-5) 0 var(--space-2)}
+.toolbar{display:flex;justify-content:flex-end;align-items:center;gap:var(--space-3)}
+#msg{font-size:var(--font-size-sm);min-height:var(--space-4)}
+code{font-family:var(--font-mono);font-size:var(--font-size-xs);background:var(--color-code-bg);padding:0 var(--space-1)}
+pre{font-family:var(--font-mono);font-size:var(--font-size-xs);white-space:pre-wrap;margin:0}
+.pill{display:inline-block;padding:0 var(--space-2);border-radius:var(--radius-none);font-size:var(--font-size-xs);background:var(--color-bg-soft);color:var(--color-text);margin-right:var(--space-2)}
+.pill-fb{background:var(--color-soft);color:var(--color-bg)}
+td button{margin:var(--space-1) var(--space-2) var(--space-1) 0}
+.form label{flex:0 0 6em;font-size:var(--font-size-md);color:var(--color-primary)}
+.form input,.form select{width:20em;padding:var(--space-1) var(--space-3);border:1px solid var(--color-border);border-radius:var(--radius-none);font-size:var(--font-size-md);font-family:var(--font-body);color:var(--color-text)}
+.form input:focus,.form select:focus{outline:2px solid var(--color-accent);outline-offset:0}
+.form .row{display:flex;align-items:center;gap:var(--space-3);margin:var(--space-3) 0}
+#msg{margin-left:auto;font-size:var(--font-size-sm);min-height:var(--space-4)}
+</style>
+</head>
+<body>
+<header id="head">
+  <h1>模型监控与管理</h1>
+  <div class="toolbar">
+    <span id="msg"></span>
+    <span class="muted">每 10s 自动刷新</span>
+    <span id="ts" class="muted">加载中…</span>
+    <button onclick="refresh()">刷新</button>
+  </div>
+</header>
+
+<h2>bot 实时状态</h2>
+<div class="card" id="runtime"></div>
+<div class="card"><h2>任务进度</h2><div id="plans">暂无任务</div></div>
+
+<h2>模型清单</h2>
+<div class="card" id="msomodels"></div>
+<div style="margin-top:var(--space-3);text-align:center"><button onclick="runBench()">全量跑分（给全部模型生成画像）</button></div>
+
+<h2>添加模型</h2>
+<div class="card form">
+  <div class="row"><label>服务商</label>
+    <select id="m_provider" onchange="onProvChange()"></select>
+  </div>
+  <div class="row" id="row_provider_new" style="display:none"><label></label>
+    <input id="m_provider_new" placeholder="新服务商名">
+  </div>
+  <div class="row" id="row_baseurl" style="display:none"><label>Base URL</label>
+    <input id="m_baseurl" placeholder="https://.../v1">
+  </div>
+  <div class="row"><label>分组（渠道）</label>
+    <select id="m_group" onchange="onGroupChange()"></select>
+  </div>
+  <div class="row" id="row_group_new" style="display:none"><label></label>
+    <input id="m_group_new" placeholder="渠道/号池名">
+  </div>
+  <div class="row" id="row_key" style="display:none"><label>API Key</label>
+    <input id="m_key" type="password" placeholder="输入 API Key">
+  </div>
+  <div class="row"><label>模型名</label>
+    <input id="m_models" placeholder="多个模型用英文逗号分隔，仅自动探测首个">
+  </div>
+  <div class="row" style="justify-content:center">
+    <button class="primary" onclick="addModel()">添加</button>
+  </div>
+</div>
+
+<h2>主链路流水</h2>
+<div class="card" id="agent"></div>
+
+<h2>token 统计</h2>
+<div class="card" id="msostats"></div>
+
+<h2>决策事件</h2>
+<div class="card" id="decisions"></div>
+
+<h2>故障档案（最近 10 条）</h2>
+<div class="card" id="faults"></div>
+
+
+<script>
+const esc = s => String(s ?? "").replace(/[&<>"]/g, c => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+const tok = n => (n === null || n === undefined) ? "-" : n.toLocaleString();
+const NEW = "__new__";
+window.MSO = {};
+
+function msg(t, ok){ document.getElementById("msg").innerHTML = `<span class="${ok?"ok":"bad"}">${esc(t)}</span>`; }
+
+// ── 表单联动: 一个表单覆盖三种情况 ──
+// 情况1 完全新服务商: 服务商选"＋新" → 出 URL+分组(文本)+key
+// 情况2 已有服务商新分组: 服务商选已有 → 分组选"＋新" → 出 key
+// 情况3 已有服务商已有分组: 全下拉 → 只填模型名
+function provList(){ return [...new Set((window.MSO.models||[]).map(x=>x.model_ref.split("/")[0]))]; }
+function groupListOf(p){ return [...new Set((window.MSO.models||[]).map(x=>x.model_ref.split("/")).filter(a=>a[0]===p).map(a=>a[1]))]; }
+
+function fillForm(){
+  const sel = document.getElementById("m_provider");
+  const cur = sel.value;   // 含 "__new__"——保留用户当前选择, 不被自动刷新重置
+  sel.innerHTML = provList().map(p=>`<option value="${esc(p)}">${esc(p)}</option>`).join("")
+    + `<option value="${NEW}">＋ 新服务商…</option>`;
+  if (cur) sel.value = cur;
+  onProvChange();
+}
+function onProvChange(){
+  const sel = document.getElementById("m_provider");
+  const isNewProv = sel.value === NEW;
+  document.getElementById("row_provider_new").style.display = isNewProv ? "" : "none";
+  document.getElementById("row_baseurl").style.display = isNewProv ? "" : "none";
+  const gs = document.getElementById("m_group");
+  if (isNewProv){
+    gs.style.display = "none";
+    document.getElementById("row_group_new").style.display = "";
+    document.getElementById("row_key").style.display = "";
+  } else {
+    gs.style.display = "block";
+    document.getElementById("row_group_new").style.display = "none";
+    const curG = gs.value;   // 含 "__new__", 同样保留
+    gs.innerHTML = groupListOf(sel.value).map(g=>`<option value="${esc(g)}">${esc(g)}</option>`).join("")
+      + `<option value="${NEW}">＋ 新分组（新 key）…</option>`;
+    if (curG && (curG === NEW || groupListOf(sel.value).includes(curG))) gs.value = curG;
+    onGroupChange();
+  }
+}
+function onGroupChange(){
+  const isNewProv = document.getElementById("m_provider").value === NEW;
+  const gSel = document.getElementById("m_group");
+  const isNewGroup = (!isNewProv) && gSel.value === NEW;
+  const showNew = isNewProv || isNewGroup;
+  document.getElementById("row_group_new").style.display = showNew ? "" : "none";
+  document.getElementById("row_key").style.display = showNew ? "" : "none";
+}
+
+async function post(url, body){
+  let r;
+  try {
+    r = await fetch(url, {method:"POST", headers:{"Content-Type":"application/json"}, body: JSON.stringify(body||{})});
+  } catch(e){ msg("❌ 请求发不出去（窗口服务没在跑？）: " + e, false); throw e; }
+  if (!r.ok){
+    let t = await r.text();
+    msg(`❌ 接口错误 ${r.status}（多半是 monitor 进程太旧，重启 python -m monitor.web_monitor）`, false);
+    throw new Error(t);
+  }
+  try { return await r.json(); } catch(e){ msg("❌ 返回不是 JSON: " + (await r.text()).slice(0,120), false); throw e; }
+}
+async function addModel(){
+  const isNewProv = document.getElementById("m_provider").value === NEW;
+  const provider = isNewProv ? document.getElementById("m_provider_new").value.trim() : document.getElementById("m_provider").value;
+  const base_url = document.getElementById("m_baseurl").value.trim();
+  const key = document.getElementById("m_key").value.trim();
+  let group = document.getElementById("m_group_new").value.trim();
+  const gSelVal = document.getElementById("m_group").value;
+  const isNewGroup = (!isNewProv) && gSelVal === NEW;
+  if (!isNewProv) group = isNewGroup ? document.getElementById("m_group_new").value.trim() : gSelVal;
+  const models = document.getElementById("m_models").value.trim();
+
+  if (!provider || !models){ msg("❌ 服务商和模型名必填", false); return; }
+  if (isNewProv && (!base_url || !key)){ msg("❌ 新服务商必须填 Base URL 和 API Key", false); return; }
+  if (isNewGroup && (!group || !key)){ msg("❌ 新分组必须填分组名和 API Key", false); return; }
+
+  msg("⏳ 添加中…");
+  const body = {provider, group, models};
+  if (isNewProv || isNewGroup) body.key = key;
+  if (isNewProv) body.base_url = base_url;
+  reportAdd(await post("/api/models/add", body));
+}
+function reportAdd(r){
+  if (!r.ok){ msg("❌ " + (r.error || "添加失败"), false); return; }
+  let t = `✅ 已添加 ${(r.added||[]).join(", ")}`;
+  const at = r.auto_test || {};
+  if (Object.keys(at).length){
+    const first = at[r.tested_ref] || at;
+    t += ` ｜ 连通: ${first.ok ? "成功 " + tok(first.latency_ms) + "ms" : "失败 " + (first.error_class||"")}`;
+  }
+  const ac = r.auto_caps || {};
+  const capsAll = ac.capabilities ? Object.values(ac.capabilities)[0] : null;
+  if (capsAll){
+    t += ` ｜ 能力实测: ` + Object.entries(capsAll).map(([k,c]) => `${k}:${c.supported===true?"✓":c.supported===false?"✗":"未测"}`).join(" ");
+  }
+  msg(t, true);
+  refresh();
+}
+const doDelete = ref => { if(confirm(`确认删除 ${ref}？`)) post("/api/models/delete", {ref}).then(r=>{ msg(r.ok?`✅ 已删除 ${r.deleted}`:"❌ "+r.error, !!r.ok); refresh(); }); };
+const setFb = ref => post("/api/models/set_fallback", {ref}).then(r=>{ msg(r.ok?`✅ 已设保底 ${r.fallback}`:"❌ "+r.error, !!r.ok); refresh(); });
+const testModel = ref => { msg(`⏳ 连通测试中 ${ref}（真实调用，稍候）…`); post("/api/models/test", {ref}).then(r=>{ const v=Object.values(r)[0]||{}; msg(v.ok?`✅ ${ref} 连通成功 ${tok(v.latency_ms)}ms`:`❌ ${ref}: ${v.error_class||""} ${v.detail||""}`, !!v.ok); }); };
+const capModel = ref => { msg(`⏳ 能力探测中 ${ref}（真实调用，稍候）…`); post("/api/models/caps", {ref}).then(r=>{ const caps=(r.capabilities||{})[ref]||{}; const tags=Object.entries(caps).map(([k,c])=>`${k}:${c.supported===true?"✓":c.supported===false?"✗":"未测"}`); msg(tags.length?`✅ ${ref} 能力: ${tags.join(" ")}`:"❌ "+(r.error||"探测失败"), true); refresh(); }); };
+const runBench = () => { if (!confirm("全量跑分：对全部模型做连通+能力探测+联网搜跑分+生成画像（真实调用，约 10 秒，产生费用）。继续？")) return; msg("⏳ 跑分中，请稍候…"); post("/api/models/benchmark", {per_group: true}).then(r=>{ if (r.ok){ const n = Object.keys(r.labels||{}).length; msg(`✅ 跑分完成，${n} 个模型画像已更新并写入 model_prefs.md`); refresh(); } else msg("❌ 跑分失败: "+(r.error||""), false); }); };
+
+async function refresh(){
+  let d;
+  try { d = await (await fetch("/api/status")).json(); }
+  catch(e){ document.getElementById("ts").textContent = "获取失败: " + e; return; }
+  window.MSO = d.mso || {};
+  fillForm();
+  document.getElementById("ts").textContent = new Date().toLocaleString();
+
+  // bot 实时状态
+  const labels = {running:"执行中", completed:"已完成", blocked:"受阻", interrupted:"已中断", cancelled:"已取消"};
+  document.getElementById("plans").innerHTML = (d.plans || []).map(p =>
+    "<p><b>" + esc(labels[p.status] || "未知") + " " + Number(p.done) + "/" + Number(p.total)
+    + "</b> " + esc(p.goal) + "<br><span class='muted'>" + esc(p.note) + "</span></p>").join("") || "暂无任务";
+  const rt = d.runtime || {};
+  const act = rt.active || [];
+  const rtHead = act.length ?
+    `<p>🟢 正在处理 <b>${act.length}</b> 条:</p>
+     <table><tr><th>渠道</th><th>用户</th><th>内容</th><th>开始</th></tr>
+     ${act.map(x=>`<tr><td>${esc(x.channel)}</td><td>${esc(x.user)}</td><td>${esc(x.note)}</td><td class="muted">${esc(x.started_at)}</td></tr>`).join("")}</table>` :
+    `<p class="muted">空闲 (bot 未运行或当前无消息在处理)</p>`;
+  const last = rt.last || {};
+  document.getElementById("runtime").innerHTML = rtHead +
+    (last.user ? `<p style="margin:var(--space-2) 0 0" class="muted">最近完成: ${esc(last.channel)} / ${esc(last.user)} / ${esc(last.note)} → ${last.ok?'<span class="ok">成功</span>':'<span class="bad">失败</span>'} @ ${esc(last.finished_at)}</p>` : "");
+
+  // 主链路
+  const a = d.agent || {};
+  const cur = a.current ? `${esc(a.current.provider)} / ${esc(a.current.model)}` : "无记录";
+  document.getElementById("agent").innerHTML = `
+    <p>当前模型: <b>${cur}</b>　今日 tokens: 输入 <b>${tok(a.today_input)}</b> / 输出 <b>${tok(a.today_output)}</b></p>
+    <table><tr><th>时间</th><th>provider</th><th>model</th><th>kind</th><th>状态</th><th>输入</th><th>输出</th><th>耗时ms</th></tr>
+    ${(a.recent||[]).map(r=>`<tr><td>${esc(r.ts)}</td><td>${esc(r.provider)}</td><td>${esc(r.model)}</td><td>${esc(r.kind)}</td>
+    <td class="${r.ok===false?"bad":"ok"}">${r.ok===false?"失败":"成功"}</td><td>${tok(r.input_tokens)}</td><td>${tok(r.output_tokens)}</td>
+    <td>${tok(r.latency_ms)}</td></tr>`).join("")}
+    </table>${a.file_exists?"":'<p class="bad">llm_usage.jsonl 不存在 (bot 尚未调用过 LLM)</p>'}`;
+
+  // mso 清单
+  const m = d.mso || {};
+  const mh = m.available ? (m.health||{}) : {};
+  const mc = m.available ? (m.capabilities||{}) : {};
+  const mm = m.available ? (m.models||[]) : [];
+  const prefs = m.available ? (m.prefs||{}) : {};
+  const ah = d.agent_health || {};
+  document.getElementById("msomodels").innerHTML = m.available ?
+    `<table><tr><th>model_ref</th><th>健康(主链路)</th><th>key</th><th>能力标签</th><th>画像</th><th>操作</th></tr>
+    ${Object.entries(mh).map(([ref,v])=>{
+      const capsObj = mc[ref] || {};
+      const tested = Object.entries(capsObj).filter(([k,c])=>c&&c.supported===true).map(([k])=>k);
+      const failed = Object.entries(capsObj).filter(([k,c])=>c&&c.supported===false).map(([k])=>k);
+      const dec = (mm.find(x=>x.model_ref===ref)||{}).capabilities_declared || [];
+      const tags = [...new Set([...tested, ...dec])];
+      const info = mm.find(x=>x.model_ref===ref)||{};
+      const prof = prefs[ref];
+      const fb = (m.fallback_ref===ref) ? '<span class="pill pill-fb">保底</span>' : "";
+      const mname = ref.split("/").slice(2).join("/");
+      const hRec = ah[mname];
+      const hTxt = v.paused ? "暂停冷却" : (hRec ? `${hRec.health}${hRec.rate!==undefined?" "+hRec.rate+"%":""} (${hRec.samples}样本)` : "无主链路样本");
+      const hCls = v.paused ? "bad" : (hRec ? (hRec.health==="healthy"?"ok":(hRec.health==="degraded"?"":(hRec.health==="样本不足"?"muted":"bad"))) : "muted");
+      return `<tr><td><code>${esc(ref)}</code>${fb}</td>
+      <td class="${hCls}">${esc(hTxt)}</td>
+      <td class="muted">${esc(info.key_status||"-")}</td>
+      <td class="caps">${tags.length?tags.map(t=>`<span class="pill">${esc(t)}</span>`).join(""):'<span class="muted">未测</span>'}
+          ${failed.length?`<span class="bad" style="font-size:var(--font-size-xs)">✗ ${failed.map(esc).join(",")}</span>`:""}</td>
+      <td class="prof">${prof?esc(prof):'未画像'}</td>
+      <td><button data-ref="${esc(ref)}" onclick="testModel(this.dataset.ref)">测试</button>
+          <button data-ref="${esc(ref)}" onclick="capModel(this.dataset.ref)">探测</button>
+          <button data-ref="${esc(ref)}" onclick="setFb(this.dataset.ref)">设保底</button>
+          <button class="danger" data-ref="${esc(ref)}" onclick="doDelete(this.dataset.ref)">删除</button></td></tr>`}).join("")}
+    </table>` : `<p class="bad">mso 不可用: ${esc(m.reason||"")}</p>`;
+
+  // token 统计
+  const st = d.mso_stats || {};
+  document.getElementById("msostats").innerHTML = Object.keys(st).length ?
+    `<table><tr><th>model_ref</th><th>调用</th><th>成功</th><th>输入tok</th><th>输出tok</th><th>最近</th></tr>
+    ${Object.entries(st).map(([ref,v])=>`<tr><td><code>${esc(ref)}</code></td><td>${tok(v.calls)}</td><td class="${v.ok?"ok":"muted"}">${tok(v.ok)}</td>
+    <td>${tok(v.input_tokens)}</td><td>${tok(v.output_tokens)}</td><td class="muted">${esc(v.last_ts)}</td></tr>`).join("")}
+    </table>` : '<span class="muted">暂无数据</span>';
+
+  // 决策事件
+  const de = d.decisions || [];
+  document.getElementById("decisions").innerHTML = de.length ?
+    `<table><tr><th>时间</th><th>类型</th><th>决策模型</th><th>内容</th></tr>
+    ${de.map(e=>`<tr><td>${esc(e.ts)}</td><td>${esc(e.type)}</td><td><code>${esc((e.data||{}).model_ref)}</code></td>
+    <td><code>${esc(JSON.stringify(e.data||{}).slice(0,120))}</code></td></tr>`).join("")}
+    </table>` : '<span class="muted">暂无决策事件</span>';
+
+  // 故障
+  const f = d.faults || [];
+  document.getElementById("faults").innerHTML = f.length ?
+    `<table><tr><th>文件</th><th>model_ref</th><th>错误类别</th><th>详情</th></tr>
+    ${f.map(x=>`<tr><td>${esc(x.file||"")}</td><td><code>${esc(x.model_ref||x.data?.model_ref||"")}</code></td>
+    <td class="bad">${esc(x.error_class||x.data?.error_class||"")}</td>
+    <td class="muted">${esc(String(x.detail||x.data?.detail||"").slice(0,80))}</td></tr>`).join("")}
+    </table>` : '<span class="muted">暂无故障记录</span>';
+}
+refresh();
+setInterval(refresh, 10000);
+</script>
+</body>
+</html>

@@ -12,12 +12,49 @@ LLM 客户端 + 高层对话助手
 import asyncio
 import json
 import logging
+import os
 import re
+import time
+from datetime import datetime
+from pathlib import Path
 from typing import Dict, List, Optional
 
 from openai import OpenAI
 
 logger = logging.getLogger("llm")
+
+USAGE_FILE = (
+    Path(os.environ["LLM_USAGE_FILE"]) if os.environ.get("LLM_USAGE_FILE")
+    else Path(__file__).resolve().parent.parent / "data" / "llm_usage.jsonl"
+)
+
+
+def _log_usage(provider: str = "", model: str = "", kind: str = "",
+               ok: bool = True, latency_ms: int = 0, error: str = "",
+               usage=None, task_type: str = ""):
+    """追加一条 LLM 调用流水到 data/llm_usage.jsonl (监控窗口数据源)
+
+    fire-and-forget: 记账失败只记 debug, 绝不影响主流程。
+    """
+    entry = {
+        "ts": datetime.now().isoformat(timespec="seconds"),
+        "provider": provider,
+        "model": model,
+        "kind": kind,                # chat / tools / embedding
+        "task_type": task_type,
+        "ok": ok,
+        "error": error[:200],
+        "latency_ms": latency_ms,
+        "input_tokens": getattr(usage, "prompt_tokens", None),
+        "output_tokens": getattr(usage, "completion_tokens", None),
+        "total_tokens": getattr(usage, "total_tokens", None),
+    }
+    try:
+        USAGE_FILE.parent.mkdir(parents=True, exist_ok=True)
+        with open(USAGE_FILE, "a", encoding="utf-8") as f:
+            f.write(json.dumps(entry, ensure_ascii=False) + "\n")
+    except Exception as e:
+        logger.debug(f"[usage] 记账失败(不影响主流程): {e}")
 
 
 def extract_json_decision(content: str) -> Optional[Dict]:
@@ -55,23 +92,37 @@ class LLMClient:
                  temperature: float = 0.6,
                  max_tokens: int = 2048):
         self.providers = providers
+        self._cooldown = {}
         self.config = config or {}
         self.temperature = temperature
         self.max_tokens = max_tokens
 
     # ── 路由 ──────────────────────────────────────────
     def _resolve(self, task_type: str = "default"):
-        """返回 (主 provider, model_role, 容灾 chain)"""
+        """返回 (主条目, model_role, 容灾 chain)
+
+        条目名两种形态:
+        - 两段式 "provider.role": config.yaml 专用 provider (vision/embedding), 模型名查 models[role]
+        - 三段式 "provider.group.model": 模型池条目 (由 mso 清单生成), 前两段之后为模型名
+        """
         routing = self.config.get("routing", {}) or {}
         key = routing.get(task_type) or routing.get("default") or "deepseek.chat"
         prov, role = key.split(".", 1)
+        # 三段式 ref: 主条目用完整 ref 作为池 key (与 fallback_chain 同构)
+        if key.count(".") >= 2 and key in self.providers:
+            prov = key
         chain = routing.get("fallback_chain") or [prov]
         return prov, role, chain
 
     def _model_name(self, prov: str, role: str) -> str:
         prov_cfg = self.config.get("providers", {}).get(prov, {})
         models = prov_cfg.get("models", {}) or {}
-        return models.get(role) or role
+        if role in models:
+            return models[role]
+        # 三段式池条目: 条目名 provider.group.model → 保留模型名中的点
+        if prov.count(".") >= 2:
+            return models.get("chat") or prov.split(".", 2)[2]
+        return role
 
     def _iter_providers(self, task_type: str):
         """按优先级 yield (provider_name, client, model_name)"""
@@ -79,7 +130,7 @@ class LLMClient:
         seen = set()
         order = [prov] + [c for c in chain if c != prov]
         for name in order:
-            if name in seen:
+            if name in seen or self._cooldown.get(name, 0) > time.monotonic():
                 continue
             seen.add(name)
             client = self.providers.get(name)
@@ -90,15 +141,53 @@ class LLMClient:
     # ── 同步调用 (内部) ──────────────────────────────
     def _chat_sync(self, client: OpenAI, model: str, messages: List[Dict],
                    temperature: Optional[float] = None,
-                   max_tokens: Optional[int] = None) -> str:
-        resp = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            temperature=temperature if temperature is not None else self.temperature,
-            max_tokens=max_tokens if max_tokens is not None else self.max_tokens,
-            stream=False,
-        )
+                   max_tokens: Optional[int] = None,
+                   usage_ctx: Optional[Dict] = None) -> str:
+        t0 = time.perf_counter()
+        ctx = usage_ctx or {}
+        try:
+            resp = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                temperature=temperature if temperature is not None else self.temperature,
+                max_tokens=max_tokens if max_tokens is not None else self.max_tokens,
+                stream=False,
+            )
+        except Exception as e:
+            _log_usage(provider=ctx.get("provider", ""), model=model,
+                       kind=ctx.get("kind", "chat"), ok=False,
+                       latency_ms=int((time.perf_counter() - t0) * 1000),
+                       error=str(e), task_type=ctx.get("task_type", ""))
+            raise
+        _log_usage(provider=ctx.get("provider", ""), model=model,
+                   kind=ctx.get("kind", "chat"), ok=True,
+                   latency_ms=int((time.perf_counter() - t0) * 1000),
+                   usage=getattr(resp, "usage", None),
+                   task_type=ctx.get("task_type", ""))
         return resp.choices[0].message.content.strip()
+
+    def supports_vision(self):
+        name, _, _ = self._resolve()
+        return bool(self.config.get("providers", {}).get(name, {}).get("vision"))
+
+    def _record_failure(self, name, exc):
+        if (getattr(exc, "status_code", None) == 402
+                or getattr(exc, "code", None) in ("Arrearage", "InsufficientBalance")):
+            self._cooldown[name] = time.monotonic() + 300
+            logger.warning("模型 %s 返回余额不足，暂停调用五分钟", name)
+
+    async def chat_vision(self, messages):
+        name, role, _ = self._resolve()
+        if not self.supports_vision() or self._cooldown.get(name, 0) > time.monotonic():
+            return ""
+        try:
+            return await asyncio.to_thread(
+                self._chat_sync, self.providers[name], self._model_name(name, role),
+                messages, usage_ctx={"provider": name, "kind": "vision"})
+        except Exception as exc:
+            self._record_failure(name, exc)
+            logger.warning("主模型识图失败，使用独立视觉服务：%s", type(exc).__name__)
+            return ""
 
     async def chat(self, messages: List[Dict],
                    temperature: Optional[float] = None,
@@ -109,10 +198,12 @@ class LLMClient:
         for name, client, model in self._iter_providers(task_type):
             try:
                 return await asyncio.to_thread(
-                    self._chat_sync, client, model, messages, temperature, max_tokens
+                    self._chat_sync, client, model, messages, temperature, max_tokens,
+                    {"provider": name, "kind": "chat", "task_type": task_type},
                 )
             except Exception as e:
                 last_err = e
+                self._record_failure(name, e)
                 logger.error(f"LLM {name}/{model} 调用失败: {e}")
         logger.error(f"LLM 所有 provider 均失败: {last_err}")
         return ""
@@ -121,17 +212,32 @@ class LLMClient:
     def _chat_sync_with_tools(self, client: OpenAI, model: str,
                               messages: List[Dict], tools: List[Dict],
                               temperature: Optional[float] = None,
-                              max_tokens: Optional[int] = None):
+                              max_tokens: Optional[int] = None,
+                              usage_ctx: Optional[Dict] = None):
         """同步调用 LLM (带 tools), 返回完整 message 对象"""
-        resp = client.chat.completions.create(
-            model=model,
-            messages=messages,
-            tools=tools,
-            tool_choice="auto",
-            temperature=temperature if temperature is not None else self.temperature,
-            max_tokens=max_tokens if max_tokens is not None else self.max_tokens,
-            stream=False,
-        )
+        t0 = time.perf_counter()
+        ctx = usage_ctx or {}
+        try:
+            resp = client.chat.completions.create(
+                model=model,
+                messages=messages,
+                tools=tools,
+                tool_choice="auto",
+                temperature=temperature if temperature is not None else self.temperature,
+                max_tokens=max_tokens if max_tokens is not None else self.max_tokens,
+                stream=False,
+            )
+        except Exception as e:
+            _log_usage(provider=ctx.get("provider", ""), model=model,
+                       kind=ctx.get("kind", "tools"), ok=False,
+                       latency_ms=int((time.perf_counter() - t0) * 1000),
+                       error=str(e), task_type=ctx.get("task_type", ""))
+            raise
+        _log_usage(provider=ctx.get("provider", ""), model=model,
+                   kind=ctx.get("kind", "tools"), ok=True,
+                   latency_ms=int((time.perf_counter() - t0) * 1000),
+                   usage=getattr(resp, "usage", None),
+                   task_type=ctx.get("task_type", ""))
         return resp.choices[0].message
 
     async def chat_with_tools(self, messages: List[Dict],
@@ -142,13 +248,17 @@ class LLMClient:
         """带工具对话, 失败自动切备用 provider, 全部失败返回 None"""
         last_err = None
         for name, client, model in self._iter_providers(task_type):
+            if self.config.get("providers", {}).get(name, {}).get("tool_use") is False:
+                continue
             try:
                 return await asyncio.to_thread(
                     self._chat_sync_with_tools, client, model,
                     messages, tools, temperature, max_tokens,
+                    {"provider": name, "kind": "tools", "task_type": task_type},
                 )
             except Exception as e:
                 last_err = e
+                self._record_failure(name, e)
                 logger.error(f"LLM tool-calling {name}/{model} 失败: {e}")
         logger.error(f"LLM tool-calling 所有 provider 均失败: {last_err}")
         return None
@@ -176,6 +286,7 @@ class LLMClient:
             {"role": "system", "content": "你只输出JSON，不要任何解释。"},
             {"role": "user", "content": prompt},
         ]
+        raw = ""
         try:
             raw = await self.chat(messages, temperature=temperature, max_tokens=max_tokens)
             if not raw:
@@ -226,12 +337,18 @@ class LLMClient:
             results: List[List[float]] = []
             for i in range(0, len(texts), 10):
                 batch = texts[i:i + 10]
+                t0 = time.perf_counter()
                 resp = await asyncio.to_thread(
                     lambda: client.embeddings.create(model=model_name, input=batch)
                 )
+                _log_usage(provider=prov_name, model=model_name, kind="embedding",
+                           ok=True, latency_ms=int((time.perf_counter() - t0) * 1000),
+                           usage=getattr(resp, "usage", None), task_type="embedding")
                 results.extend([d.embedding for d in resp.data])
             return results
         except Exception as e:
+            _log_usage(provider=prov_name, model=model_name, kind="embedding",
+                       ok=False, error=str(e), task_type="embedding")
             logger.error(f"[LLM] embedding 调用失败: {e}")
             return None
             return None

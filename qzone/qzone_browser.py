@@ -905,116 +905,22 @@ class QZoneBrowser:
         _Callback({ code, data: { main: {...}, data: [entries...] } })
         """
         all_entries: List[Dict] = []
-        # 调试: 记录前 3 个非空响应的顶层结构, 用于诊断 friend_circle/target 模式 0 条问题
-        debug_count = 0
+        def entries(node, depth=0):
+            if isinstance(node, list):
+                return [item for item in node if isinstance(item, dict)]
+            if isinstance(node, dict) and depth < 5:
+                for key in ("data", "feedlist", "vFeeds", "feeds", "list", "msglist", "main"):
+                    found = entries(node.get(key), depth + 1)
+                    if found:
+                        return found
+            return []
 
         for resp in intercepted:
-            text = resp.get("text", "")
-            # 调试先跑一次, 无论 entries 多少, 都能看到真实结构
-            if debug_count < 3 and text and len(text) > 100:
-                data_dbg = self._parse_jsonp(text)
-                if data_dbg:
-                    inner = data_dbg.get("data", {})
-                    inner_type = (
-                        type(inner).__name__
-                        if not isinstance(inner, dict)
-                        else f"dict(keys={list(inner.keys())[:8]})"
-                    )
-                    if isinstance(inner, dict):
-                        # 兼容多种嵌套结构:
-                        # - inner.data / inner.feedlist (旧格式)
-                        # - inner.main → main.feeds / main.data (新格式)
-                        raw_entries = (
-                            inner.get("data")
-                            or inner.get("feedlist")
-                            or inner.get("list")
-                            or []
-                        )
-                        # QZone 新格式: data.main 下可能有 feeds/data/list
-                        main = inner.get("main")
-                        if isinstance(main, dict) and not raw_entries:
-                            raw_entries = (
-                                main.get("feeds")
-                                or main.get("data")
-                                or main.get("list")
-                                or []
-                            )
-                    elif isinstance(inner, list):
-                        raw_entries = inner
-                    else:
-                        raw_entries = []
-                    first_uin = ""
-                    first_key = ""
-                    if (
-                        isinstance(raw_entries, list)
-                        and raw_entries
-                        and isinstance(raw_entries[0], dict)
-                    ):
-                        first = raw_entries[0]
-                        first_uin = (
-                            first.get("uin", "")
-                            or (
-                                first.get("userinfo", {}).get("uin", "")
-                                if isinstance(first.get("userinfo"), dict)
-                                else ""
-                            )
-                            or (
-                                first.get("feedinfo", {}).get("uin", "")
-                                if isinstance(first.get("feedinfo"), dict)
-                                else ""
-                            )
-                        )
-                        first_key = first.get("key", "")
-                    logger.info(
-                        f"[QZone列表] [DEBUG] 响应 #{debug_count} "
-                        f"(len={len(text)}): 顶层 keys={list(data_dbg.keys())[:5]}, "
-                        f"inner={inner_type}, raw_entries="
-                        f"{len(raw_entries) if isinstance(raw_entries, list) else type(raw_entries).__name__}, "
-                        f"首条 uin={first_uin!r} key={first_key!r}"
-                    )
-                else:
-                    logger.info(
-                        f"[QZone列表] [DEBUG] 响应 #{debug_count} "
-                        f"(len={len(text)}): JSONP 解析失败, "
-                        f"前100字符={text[:100]!r}"
-                    )
-                debug_count += 1
-
-            data = self._parse_jsonp(text)
-            if not data:
+            data = self._parse_jsonp(resp.get("text", ""))
+            if isinstance(data, dict) and data.get("code") not in (None, 0, "0"):
+                logger.warning("空间动态接口返回错误码 %s", data["code"])
                 continue
-
-            inner = data.get("data", {})
-            if isinstance(inner, dict):
-                # QZone infocenter 结构: data.main.data / data.main.vFeeds
-                # 先试 data.data, 没有就挖 data.main
-                entries = inner.get("data") or inner.get("feedlist") or []
-                if not entries and "main" in inner:
-                    main = inner["main"]
-                    if isinstance(main, dict):
-                        entries = (
-                            main.get("data")
-                            or main.get("vFeeds")
-                            or main.get("feedlist")
-                            or []
-                        )
-                # data.data 也可能是 { data: [...], main: {...} }
-                if isinstance(entries, dict):
-                    entries = (entries.get("data")
-                               or entries.get("feedlist")
-                               or entries.get("vFeeds")
-                               or [])
-            elif isinstance(inner, list):
-                entries = inner
-            else:
-                entries = []
-
-            if not isinstance(entries, list):
-                continue
-
-            for e in entries:
-                if isinstance(e, dict):
-                    all_entries.append(e)
+            all_entries.extend(entries(data))
         return all_entries
 
     async def _scrape_feeds_from_dom(self) -> List[Dict]:
@@ -1267,6 +1173,10 @@ class QZoneBrowser:
             except Exception:
                 pass
             return None
+
+        wrapped = re.fullmatch(r"\s*[\w.]+\s*\(\s*(\[.*\])\s*\)\s*;?\s*", text, re.S)
+        if wrapped:
+            return _try_parse_json(wrapped.group(1))
 
         # 多种回调模式
         callback_patterns = [

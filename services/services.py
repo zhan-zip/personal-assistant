@@ -61,14 +61,33 @@ class VisionClient:
 
 
 class SearchClient:
-    """博查联网搜索 (aiohttp 异步)"""
+    """优先使用 DeepSeek 官方搜索，失败或无结果时回退博查。"""
 
-    def __init__(self, api_key: str, base_url: str, freshness: str = "noLimit"):
+    def __init__(self, api_key: str, base_url: str, freshness: str = "noLimit", deepseek_key: str = ""):
+        self.deepseek_key = deepseek_key
         self.api_key = api_key
         self.base_url = base_url
         self.freshness = freshness
 
     async def search(self, query: str, count: int = 5) -> Optional[str]:
+        if self.deepseek_key:
+            try:
+                async with _get_bot_session().post(
+                    "https://api.deepseek.com/v1/tools/search",
+                    headers={"Authorization": f"Bearer {self.deepseek_key}"},
+                    json={"query": query, "count": min(50, max(1, count))},
+                    timeout=aiohttp.ClientTimeout(total=15),
+                ) as resp:
+                    resp.raise_for_status()
+                    pages = (await resp.json()).get("results", [])
+                lines = [f"{i}. {p.get('title', '')} {p.get('url', '')}\n{p.get('summary', '')}"
+                         for i, p in enumerate(pages[:count], 1) if p.get("title") or p.get("summary")]
+                if lines:
+                    return "\n".join(lines)
+            except (aiohttp.ClientError, TimeoutError, ValueError, AttributeError, TypeError) as exc:
+                logger.warning("官方搜索不可用，尝试博查：%s", type(exc).__name__)
+        if not self.api_key:
+            return None
         try:
             headers = {
                 "Authorization": f"Bearer {self.api_key}",

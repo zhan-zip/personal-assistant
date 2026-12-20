@@ -4,6 +4,7 @@ QQ AI 机器人主类
 - 编排各模块 (LLM / Vision / Profile / Commands / Proactive / QZone / Event)
 """
 import asyncio
+from pathlib import Path
 import json
 import logging
 import os
@@ -19,11 +20,13 @@ from protocols.onebot import OneBotAdapter
 from protocols.web import WebAdapter
 from qzone.qzone_browser import QZoneBrowser, _extract_f_info_text
 from core.commands import CommandHandler
+from core.runtime_status import RuntimeStatus
 from proactive.proactive import ProactiveManager
 from profile.profile import ProfileManager
 from services.services import VisionClient, SearchClient, MediaService, set_bot_instance
 from core.progress_reporter import ProgressReporter
 from llm.llm import LLMClient
+from core.planner import Planner
 from core.message_processor import MessageProcessor
 from core.event_handler import EventHandler
 from core.utils import now_iso, format_time
@@ -31,6 +34,7 @@ from core.memory_store import get_store
 
 logger = logging.getLogger("bot")
 logger.setLevel(logging.INFO)
+logger.propagate = False
 if not logger.handlers:
     handler = logging.StreamHandler()
     handler.setFormatter(
@@ -43,7 +47,7 @@ if not logger.handlers:
 # 表现就是: 代码里有 logger.info 但 bot.log 看不到, 排查 bug 时极度困难
 _root = logging.getLogger()
 if not _root.handlers:
-    _root.addHandler(handler)
+    _root.addHandler(logger.handlers[0])
     _root.setLevel(logging.INFO)
 
 CHAT_MEMORY_FILE = "chat_memory.json"
@@ -113,6 +117,8 @@ class QQBot:
         self._retry_count = 0
         self._bg_started = False
 
+        self.runtime_status = RuntimeStatus(Path(__file__).resolve().parent / "data" / "runtime_status.json")
+
         # 外部 MCP 客户端管理器 (配置驱动: mcp_integration/configs/*.yaml), 启动时连接并入 tool-calling
         self.mcp_manager = None
 
@@ -154,6 +160,7 @@ class QQBot:
         self._qzone_initializing = False
 
         # 子系统
+        self._sync_model_pool()   # 对话池从 mso 清单生成 (失败仅降级回 config.yaml 静态池)
         self.llm = LLMClient(
             providers=self._llm_clients,
             config=self.config["llm"],
@@ -169,12 +176,15 @@ class QQBot:
             api_key=scfg.get("api_key", ""),
             base_url=scfg.get("base_url", "https://api.bochaai.com/v1/web-search"),
             freshness=scfg.get("freshness", "noLimit"),
+            deepseek_key=os.getenv("DEEPSEEK_SEARCH_API_KEY", os.getenv("DEEPSEEK_API_KEY", ""))
+            if scfg.get("prefer_deepseek", True) else "",
         )
         self.media = MediaService(self)
         self.profile_manager = ProfileManager(self)
         self.command_handler = CommandHandler(self)
         self.proactive_manager = ProactiveManager(self)
         self.message_processor = MessageProcessor(self)
+        self.planner = Planner(self)
         self.event_handler = EventHandler(self)
         self.progress = ProgressReporter(self)
 
@@ -369,6 +379,46 @@ class QQBot:
                 logger.warning(f"[MEM] 清空落盘失败: {e}")
             return True
         return False
+
+    def _sync_model_pool(self):
+        """从 mso 清单生成对话池 (每个 provider.group.model 一个条目)
+
+        - 注入 self._llm_clients (OpenAI client) 与 self.config["llm"]["routing"]
+        - vision/embedding 等专用条目不动 (两段式 routing 不受影响)
+        - 失败仅 warning, 静态 config 池照常工作
+        """
+        from core.model_pool import build_llm_pool
+        from openai import OpenAI
+        try:
+            spec, routing = build_llm_pool()
+            if not spec:
+                logger.info("[model_pool] mso 清单无对话池条目, 使用 config.yaml 静态池")
+                return
+            clients = {ref: OpenAI(api_key=s["api_key"], base_url=s["base_url"], timeout=60, max_retries=0)
+                       for ref, s in spec.items()}
+            providers = self.config["llm"].setdefault("providers", {})
+            # 所有客户端构造成功后再替换旧池
+            for k in [k for k in self._llm_clients if k.count(".") >= 2]:
+                del self._llm_clients[k]
+                providers.pop(k, None)
+            self._llm_clients.update(clients)
+            for ref, s in spec.items():
+                providers[ref] = {k: s[k] for k in ("models", "vision", "tool_use")}
+            r = self.config["llm"].setdefault("routing", {})
+            # 静态配置指定的服务商在清单中时优先使用，保底仍由清单决定。
+            preferred = getattr(self, "_preferred_route", r.get("default", ""))
+            self._preferred_route = preferred
+            provider, _, role = preferred.partition(".")
+            model = providers.get(provider, {}).get("models", {}).get(role)
+            candidates = [ref for ref in routing["fallback_chain"]
+                          if ref.startswith(provider + ".") and spec[ref]["models"]["chat"] == model]
+            r["default"] = preferred if preferred in spec else next(iter(candidates), routing["default"])
+            r["reasoner"] = r["default"]
+            r["fallback_chain"] = routing["fallback_chain"]
+            logger.info(f"[model_pool] 对话池已同步: {len(spec)} 个模型, 默认 {r['default']}")
+            return True
+        except Exception as e:
+            logger.warning(f"[model_pool] 对话池同步失败 (使用静态池): {e}")
 
     async def _init_memory(self):
         """启动时从 SQLite 载入记忆到内存缓存; SQLite 为空时从旧 JSON 迁移"""
@@ -800,14 +850,18 @@ class QQBot:
 
     async def run(self):
         """主循环: 并发连接所有 adapter, 各自断线自动重连"""
-        await self._init_memory()   # 从 SQLite 载入记忆 / 迁移旧 JSON
+        await self._init_memory()
+        await self.memory_store.interrupt_plans()
         await self._init_vector_store()   # 语义记忆向量库 (失败自动降级关键词检索)
         await self._init_mcp_clients()   # 连接外部 MCP server (configs/*.yaml 配置驱动)
         tasks = [
             asyncio.create_task(self._adapter_loop(name, adp))
             for name, adp in self.adapters.items()
         ]
-        await asyncio.gather(*tasks)
+        try:
+            await asyncio.gather(*tasks)
+        finally:
+            await self._shutdown()
 
     async def _init_mcp_clients(self):
         """连接外部 MCP server (配置驱动, 见 mcp_integration/configs/*.yaml),
@@ -879,8 +933,26 @@ class QQBot:
         await self._start_background_tasks()
 
     async def _on_message(self, message):
-        """Adapter 收到统一 Message → 交给事件处理器"""
-        asyncio.create_task(self.event_handler.handle_message(message))
+        """Adapter 收到统一 Message → 交给事件处理器 (带运行状态跟踪)"""
+        asyncio.create_task(self._process_with_status(message))
+
+    async def _process_with_status(self, message):
+        """消息处理 + 运行状态落盘 (窗口"实时状态"数据源; 测试装配可缺省)"""
+        rs = getattr(self, "runtime_status", None)
+        if rs is None:
+            await self.event_handler.handle_message(message)
+            return
+        tid = str(message.message_id or f"{message.channel}-{message.user_id}-{time.time()}")
+        rs.start(
+            tid, message.user_id, message.channel,
+            note=(message.text or "[图片]")[:30],
+        )
+        try:
+            await self.event_handler.handle_message(message)
+        except Exception:
+            rs.finish(tid, ok=False)
+            raise
+        rs.finish(tid)
 
     async def _on_adapter_event(self, event: Dict):
         """Adapter 收到非消息事件（撤回通知/心跳等）→ 交给事件处理器"""
@@ -889,6 +961,10 @@ class QQBot:
     async def _shutdown(self):
         """最终清理: 关闭所有适配器 / 浏览器 / HTTP 会话"""
         self.running = False
+        for task in self._bg_tasks:
+            task.cancel()
+        await asyncio.gather(*self._bg_tasks, return_exceptions=True)
+        await self.planner.close()
         for adp in self.adapters.values():
             try:
                 await adp.close()
