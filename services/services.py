@@ -22,44 +22,6 @@ if TYPE_CHECKING:
 logger = logging.getLogger("services")
 
 
-class VisionClient:
-    """通义千问视觉模型"""
-
-    def __init__(self, vision_client, model: str):
-        self.client = vision_client
-        self.model = model
-
-    async def describe(self, image_data_url: str) -> Optional[str]:
-        if not self.client:
-            return None
-        logger.info(f"调用视觉模型: model={self.model} url_prefix={image_data_url[:60]}")
-
-        def _sync_call():
-            return self.client.chat.completions.create(
-                model=self.model,
-                messages=[{
-                    "role": "user",
-                    "content": [
-                        {"type": "image_url",
-                         "image_url": {"url": image_data_url}},
-                        {"type": "text",
-                         "text": "请用简洁的中文描述这张图片里有什么。只描述事实，不要联想。"},
-                    ]
-                }],
-                max_tokens=500,
-                temperature=0.1
-            )
-
-        try:
-            response = await asyncio.to_thread(_sync_call)
-            result = response.choices[0].message.content.strip()
-            logger.info(f"视觉模型返回: {result[:100]}")
-            return result
-        except Exception as e:
-            logger.error(f"视觉模型调用失败: {type(e).__name__}: {e}")
-            return None
-
-
 class SearchClient:
     """优先使用 DeepSeek 官方搜索，失败或无结果时回退博查。"""
 
@@ -133,6 +95,27 @@ class SearchClient:
             return None
 
 
+def _image_data_url(data: str, hint: str = "") -> str:
+    """优先按文件头判定格式，兼容 NapCat 缺失类型和 CDN 通用响应头。"""
+    if data.startswith("data:image/"):
+        hint, data = data[5:].split(",", 1)
+    kind = (hint or "").split(";")[0].lower().removeprefix("image/")
+    if kind in ("jpg", "jfif"):
+        kind = "jpeg"
+    header = base64.b64decode(data[:16])
+    if header.startswith(b"\xff\xd8\xff"):
+        kind = "jpeg"
+    elif header.startswith(b"\x89PNG\r\n\x1a\n"):
+        kind = "png"
+    elif header.startswith((b"GIF87a", b"GIF89a")):
+        kind = "gif"
+    elif header.startswith(b"RIFF") and header[8:12] == b"WEBP":
+        kind = "webp"
+    if kind not in ("jpeg", "png", "gif", "webp"):
+        raise ValueError("无法确定支持的图片格式")
+    return f"data:image/{kind};base64,{data}"
+
+
 class MediaService:
     """图片下载 / URL 抓取 (aiohttp 异步)"""
 
@@ -150,19 +133,18 @@ class MediaService:
                 if data:
                     # 情况1: dict 中有 base64
                     if isinstance(data, dict):
-                        if data.get("data"):
-                            b64 = data["data"]
-                            mime = data.get("type", "image/png")
-                            return f"data:{mime};base64,{b64}"
+                        if isinstance(data.get("data"), str) and data["data"]:
+                            return _image_data_url(data["data"], data.get("type"))
                         # 情况2: dict 中只有 file → 本地路径
                         if data.get("file"):
                             return self._read_local_as_data_url(data["file"])
                     # 情况3: 字符串
                     if isinstance(data, str) and data:
-                        if data.startswith("data:") or len(data) > 200:
-                            return data
-                        if os.path.exists(data):
+                        if data.startswith("data:image/"):
+                            return _image_data_url(data)
+                        if len(data) <= 1024 and os.path.isfile(data):
                             return self._read_local_as_data_url(data)
+                        return _image_data_url(data)
             except Exception as e:
                 logger.error(f"NapCat下载图片失败: {e}")
 
@@ -182,7 +164,7 @@ class MediaService:
                         img_data = base64.b64encode(img_bytes).decode()
                         mime = resp.headers.get("Content-Type", "image/png")
                         logger.info(f"下载图片成功: {img_url[:60]}...")
-                        return f"data:{mime};base64,{img_data}"
+                        return _image_data_url(img_data, mime)
             except Exception as e:
                 logger.error(f"下载图片失败: {img_url[:60]}... {e}")
 
@@ -197,7 +179,7 @@ class MediaService:
             ext = os.path.splitext(file_path)[1].lower()
             mime = MIME_BY_EXT.get(ext, "image/png")
             logger.info(f"本地图片转base64成功, size={len(img_bytes)}")
-            return f"data:{mime};base64,{b64}"
+            return _image_data_url(b64, mime)
         except Exception as e:
             logger.error(f"读取本地图片失败: {file_path} -> {e}")
             return None
@@ -217,19 +199,8 @@ class MediaService:
                 if "image" in content_type:
                     img_bytes = await resp.read()
                     img_data = base64.b64encode(img_bytes).decode()
-                    ext = content_type.split("/")[-1].split(";")[0]
-                    if ext in ("jpeg", "jpg", "jfif"):
-                        mime = "image/jpeg"
-                    elif ext == "png":
-                        mime = "image/png"
-                    elif ext == "gif":
-                        mime = "image/gif"
-                    elif ext == "webp":
-                        mime = "image/webp"
-                    else:
-                        mime = f"image/{ext}"
-                    data_url = f"data:{mime};base64,{img_data}"
-                    desc = await self.bot.vision.describe(data_url)
+                    data_url = _image_data_url(img_data, content_type)
+                    desc = await self.bot._call_vision(data_url)
                     return f"[图片]\n{desc}" if desc else "[图片]\n(无法识别)"
                 else:
                     html = await resp.text()

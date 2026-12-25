@@ -277,16 +277,10 @@ async def test_bot_message_callback():
     b._init_profile_cache = fake_init
     b._start_background_tasks = fake_start_bg
 
-    class FakeProgress:
-        async def init_pool(self):
-            calls.append("init_pool")
-
-    b.progress = FakeProgress()
-
     await b._on_adapter_ready()
     await asyncio.sleep(0.1)
     assert b.running is True and b._retry_count == 0 and b._bg_started is True
-    assert calls[0] == "init_profile" and "init_pool" in calls and "start_bg" in calls
+    assert calls[0] == "init_profile" and "start_bg" in calls
     before = len(calls)
     await b._on_adapter_ready()   # 第二次不应重复初始化
     assert len(calls) == before, "后台任务不应重复初始化"

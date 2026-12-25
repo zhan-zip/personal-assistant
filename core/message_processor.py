@@ -11,6 +11,7 @@ import re
 import time
 from typing import TYPE_CHECKING, Dict, List, Optional, Tuple
 
+from core.progress_reporter import report_stage
 from core.utils import BEIJING_TZ, now_iso, sanitize_llm_response
 from llm.tools import TOOLS, TOOLS_README, execute_tool
 
@@ -75,7 +76,7 @@ class MessageProcessor:
                     extra_info.append(f"[联网搜索结果]\n{search_result}")
 
         # 2. 抓取 URL
-        urls = re.findall(r"https?://[^\s]+", message)
+        urls = [] if message.startswith(("#测试识图", "#vision")) else re.findall(r"https?://[^\s]+", message)
         for url in urls[:3]:
             result = await self.bot._fetch_url(url)
             if result:
@@ -104,22 +105,15 @@ class MessageProcessor:
         # 4. 图片视觉识别
         if has_image and image_segments:
             vcfg = self.bot.config.get("vision", {})
-            direct = (direct_images is not None and vcfg.get("direct", True)
-                      and getattr(getattr(self.bot, "llm", None), "supports_vision", lambda: False)())
-            if vcfg.get("enabled") and (direct or self.bot.vision_client):
+            if vcfg.get("enabled") and direct_images is not None:
                 for img_seg in image_segments:
                     img_data = await self.bot._download_image_from_qq(img_seg)
                     if img_data:
-                        if direct:
-                            direct_images.append(img_data)
-                            continue
-                        desc = await self.bot._call_vision(img_data)
-                        if desc:
-                            extra_info.append(f"[用户发来的图片内容]\n{desc}")
-                        else:
-                            extra_info.append("[用户发来了一张图片，视觉模型暂时无法识别。不要猜测。]")
+                        direct_images.append(img_data)
                     else:
                         extra_info.append("[用户发来了一张图片，下载失败无法查看。不要假装看到。]")
+            else:
+                extra_info.append("[用户发来了一张图片，识图未启用。不要猜测。]")
 
         # 返回干净的原始消息 + extra_info (不再拼接到消息体)
         return message, extra_info
@@ -145,8 +139,10 @@ class MessageProcessor:
         messages: List[Dict] = []
         if allowed_tools is not None:
             history = []
-        elif history and history[-1]["role"] == "user" and history[-1]["content"] == message:
-            history = history[:-1]
+        elif history and history[-1]["role"] == "user":
+            current = {message, message + " [图片]", "[用户发送了一张图片]"}
+            if history[-1]["content"] in current:
+                history = history[:-1]
         for msg in history:
             messages.append({"role": msg["role"], "content": msg["content"]})
 
@@ -193,14 +189,7 @@ class MessageProcessor:
 
         if images:
             answer = await self.bot.llm.chat_vision(full_messages)
-            if answer:
-                return answer
-            details = list(extra_info or [])
-            for image in images:
-                desc = await self.bot._call_vision(image) if self.bot.vision_client else None
-                details.append("[图片] " + (desc or "无法识别，请勿猜测。"))
-            return await self.generate_response(user_id, message, group_id, details,
-                                                task_context=task_context)
+            return answer or "当前没有可用的识图模型，请稍后重试。"
 
         # Tool-calling 循环
         max_tool_rounds = 3
@@ -247,10 +236,23 @@ class MessageProcessor:
                     f"[TOOL] 第{round_num + 1}轮 LLM 请求: "
                     f"{tool_name}({arguments})"
                 )
-                tool_result = await execute_tool(self.bot, tool_name, arguments, user_id)
-                logger.info(
-                    f"[TOOL] 结果 ({tool_name}): {tool_result[:100]!r}"
-                )
+                stage = {"resolve_qq": "正在核对查询对象", "get_qzone_feeds": "正在准备读取空间",
+                         "search_web": "正在联网搜索"}.get(tool_name, f"正在调用工具 {tool_name}")
+                report_stage(stage)
+                if tool_name == "get_qzone_feeds":
+                    latest = bool(re.search(
+                        r"(?:最新|最近|最顶上|刚发)(?:的)?(?:一条|1条|一篇|那条|这条|一则)"
+                        r"|第[一1]条|最新(?:的)?(?:动态|说说|一张图)", message))
+                    tool_result = await execute_tool(self.bot, tool_name, arguments, user_id, latest=latest)
+                    logger.info("[空间工具] 单条详情=%s 字数=%d", latest, len(tool_result))
+                    report_stage("空间数据已返回，正在整理回复")
+                else:
+                    tool_result = await execute_tool(self.bot, tool_name, arguments, user_id)
+                    logger.info(f"[TOOL] 结果 ({tool_name}): {tool_result[:100]!r}")
+                if tool_name == "get_qzone_feeds" and tool_result.startswith("QZone:"):
+                    return tool_result
+                if tool_name != "get_qzone_feeds":
+                    report_stage("工具已返回，正在整理回复")
                 full_messages.append({
                     "role": "tool",
                     "tool_call_id": tc.id,
@@ -344,19 +346,13 @@ class MessageProcessor:
             # 注意: #发动态 / #qzone 自有阶段进度, 不包 with_progress 避免双重进度
             _QZONE_READ_PREFIXES = (
                 "#动态列表", "#qzone_feeds", "#qzone_detail",
-                "#好友圈", "#空间圈", "#friend_circle", "#空间", "#qq空间",
+                "#好友圈", "#空间圈", "#friend_circle", "#空间", "#qq空间", "#QQ空间", "#我的空间",
                 "#动态详情", "#查看动态",
             )
-            _QZONE_PUBLISH_PREFIXES = ("#发动态", "#qzone")
-            if any(text.startswith(p) for p in _QZONE_PUBLISH_PREFIXES):
-                # 发布命令自有阶段进度回调, 不需要外层 with_progress
-                command_response = await self.bot.command_handler.handle(
-                    user_id, text, group_id
-                )
-            elif any(text.startswith(p) for p in _QZONE_READ_PREFIXES):
+            if any(text.startswith(p) for p in _QZONE_READ_PREFIXES):
                 command_response = await self.bot.progress.with_progress(
                     "查找动态", self.bot.command_handler.handle(user_id, text, group_id),
-                    user_id, group_id,
+                    user_id, group_id, channel,
                 )
             else:
                 command_response = await self.bot.command_handler.handle(
@@ -371,15 +367,10 @@ class MessageProcessor:
         # 写入护栏: 防御任何代码路径把系统/搜索结果错写成 user 消息
         # 注意: "[图片]" 是合法的"用户只发了图"占位, 不能误伤
         if text:
-            user_history_text = text
+            user_history_text = text + (" [图片]" if has_image else "")
         elif has_image:
-            # 把视觉描述写进历史, 后续 LLM 能看到图的内容
-            vision_in_history = ""
-            for ei in extra_info:
-                if ei.startswith(("[用户发来了一张图片", "[用户发来的图片内容")):
-                    vision_in_history = ei
-                    break
-            user_history_text = vision_in_history or "[用户发送了一张图片]"
+            # 图片内容只用于当轮，历史不保存原始图片数据。
+            user_history_text = "[用户发送了一张图片]"
         else:
             user_history_text = ""
 
@@ -409,10 +400,10 @@ class MessageProcessor:
                 + "\n".join(related)
             )
         response = await self.bot.progress.with_progress(
-            "处理", self.generate_response(user_id, clean_message, group_id,
+            "正在等待模型回复", self.generate_response(user_id, clean_message, group_id,
                                            extra_info=extra_info or None, images=direct_images,
                                            task_context=planner.context(message) if planner else ""),
-            user_id, group_id,
+            user_id, group_id, channel,
         )
         response = response or "暂时无法获取模型回复，请稍后重试。"
         logger.info(f"生成回复: {response[:50]}")
@@ -467,10 +458,11 @@ class MessageProcessor:
         top_k = int(vcfg.get("top_k", 5))
         threshold = vcfg.get("threshold")
         try:
-            vecs = await self.bot.llm.embed_texts([query])
+            vecs = await vs.embed_texts([query])
             if not vecs:
                 return []
-            hits = await vs.search(vecs[0], limit=top_k, threshold=threshold)
+            hits = await vs.search(vecs[0], limit=top_k, threshold=threshold,
+                                   session_id=self.bot._get_cache_key(user_id, group_id))
         except Exception as e:
             logger.warning(f"[VEC] 相关记忆检索失败: {e}")
             return []

@@ -4,7 +4,7 @@
 与 core/memory_store.py (SQLite + FTS5 关键词检索) 互补:
 - 每条消息 embedding 后 upsert 进 ChromaDB, 幂等去重
 - 语义检索 query 的最近邻
-- embedding 由外部注入 (llm/llm.py 的 embed_texts, DashScope text-embedding-v3 1024 维)
+- 使用本机缓存的 BGE 中文模型生成 512 维向量
 
 参考 Food-Time C3 修复: 构建必须幂等 (已存在跳过), 避免重复 delete/add 损坏持久化文件。
 """
@@ -39,11 +39,29 @@ class VectorStore:
     def __init__(self, persist_dir: str = "vector_db"):
         self._client = chromadb.PersistentClient(path=persist_dir)
         self._col: Any = None
+        self._encoder = None
+        self._encode_lock = asyncio.Lock()
+
+    async def load_encoder(self):
+        def load():
+            from sentence_transformers import SentenceTransformer
+            return SentenceTransformer("BAAI/bge-small-zh-v1.5", device="cpu", local_files_only=True)
+        self._encoder = await asyncio.to_thread(load)
+
+    async def embed_texts(self, texts):
+        if not texts:
+            return []
+        async with self._encode_lock:
+            vectors = await asyncio.to_thread(
+                self._encoder.encode, texts, normalize_embeddings=True, show_progress_bar=False)
+            return vectors.tolist()
 
     @property
     def col(self) -> Any:
         if self._col is None:
-            self._col = self._client.get_or_create_collection(name="messages")
+            # 不与旧模型共享索引，避免维度冲突或混用不同向量空间。
+            self._col = self._client.get_or_create_collection(
+                name="messages_bge_small_zh_v15", embedding_function=None)
         return self._col
 
     def count(self) -> int:

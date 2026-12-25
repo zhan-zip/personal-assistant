@@ -16,20 +16,12 @@ llm:
       models:
         chat: ""                    # 从 .env 的 DEEPSEEK_MODEL 加载 (默认 deepseek-chat)
         reasoner: "deepseek-reasoner"   # 复杂推理：路由位预留，暂不启用
-    qwen:                           # 容灾 + 视觉（复用视觉专属空间的 key）
-      api_key: ""                   # 从 .env 的 VISION_API_KEY 加载
-      base_url: ""                  # 从 .env 的 VISION_BASE_URL 加载
-      models:
-        chat: ""                    # 从 .env 的 QWEN_MODEL 加载 (默认 qwen-plus)
-        reasoner: "qwen-max"
-        vision: ""                  # 从 .env 的 VISION_MODEL 加载 (默认 qwen-vl-max)
-        embedding: "text-embedding-v3"  # 观察中，暂不启用
   routing:
+    # 已知超时的型号仅允许手动切换，不参与自动降级
+    manual_only: ["claude-sonnet-5"]
     default: "deepseek.chat"                # 默认主对话
     reasoner: "deepseek.reasoner"           # 复杂推理：预留位，暂不启用
-    vision: "qwen.vision"
-    embedding: "qwen.embedding"             # 观察中，暂不启用
-    fallback_chain: ["deepseek", "qwen"]    # 主模型失败自动切备用
+    fallback_chain: ["deepseek"]    # 主模型失败自动切备用
   max_tokens: 2048
   temperature: 0.6
   max_history: 20
@@ -77,10 +69,6 @@ proactive:
 
 vision:
   enabled: true
-  direct: true  # 主模型具备视觉能力时优先使用
-  api_key: ""  # 从 .env 的 VISION_API_KEY 加载
-  base_url: ""  # 从 .env 的 VISION_BASE_URL 加载
-  model: ""  # 从 .env 的 VISION_MODEL 加载
   prompt: "请详细描述这张图片的内容：包括主体、场景、关键文字（如果有）、氛围、情绪。回复简洁但信息丰富，200字以内。"
   download_via_napcat: true
 
@@ -140,7 +128,7 @@ workspace:
   dir: "workspace"   # 沙箱工作目录: 文件工具(read_file/write_file/append_file/list_files)只能读写这里
 
 memory:
-  vector:   # 语义记忆 RAG (ChromaDB + DashScope text-embedding-v3, 复用 VISION 密钥)
+  vector:   # 语义记忆 RAG (ChromaDB + 本地 BGE 中文模型)
     enabled: true      # false 则纯关键词检索 (FTS5)
     persist_dir: "vector_db"   # ChromaDB 持久化目录 (已 gitignore)
     top_k: 5           # 每轮检索注入的相关记忆条数

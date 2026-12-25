@@ -3,7 +3,7 @@ LLM 客户端 + 高层对话助手
 
 所有调用大模型的入口都收口在本模块:
 - LLMClient: 多 provider 路由 + 容灾 (failover)
-    - 每个 provider 一个 OpenAI client (deepseek / qwen / ...)
+    - 每个 provider 一个 OpenAI client (deepseek / backup / ...)
     - 按 task_type 路由到指定 provider + model
     - 主 provider 调用失败时自动切 fallback_chain 里的备用 provider
 - chat_with_persona: 把人设 + 用户消息打包, 调用 LLM, 返回纯文本
@@ -79,13 +79,13 @@ def extract_json_decision(content: str) -> Optional[Dict]:
 class LLMClient:
     """多 provider LLM 客户端
 
-    - providers: {"deepseek": OpenAI-client, "qwen": OpenAI-client, ...}
+    - providers: {"deepseek": OpenAI-client, "backup": OpenAI-client, ...}
     - config: llm 配置段, 含 providers / routing / fallback_chain
     - routing 决定 task_type → (provider, model_role) 的映射:
         e.g. routing.default = "deepseek.chat"
              routing.reasoner = "deepseek.reasoner"   (预留位, 暂不启用)
-             routing.vision = "qwen.vision"
-    - fallback_chain: ["deepseek", "qwen"] 主 provider 失败时按序切换
+    - 识图从默认路由中筛选支持图片的模型，优先使用 DeepSeek。
+    - fallback_chain: ["deepseek", "backup"] 主 provider 失败时按序切换
     """
 
     def __init__(self, providers: Dict[str, OpenAI], config: Dict,
@@ -102,12 +102,14 @@ class LLMClient:
         """返回 (主条目, model_role, 容灾 chain)
 
         条目名两种形态:
-        - 两段式 "provider.role": config.yaml 专用 provider (vision/embedding), 模型名查 models[role]
+        - 两段式 "provider.role": config.yaml 静态服务商, 模型名查 models[role]
         - 三段式 "provider.group.model": 模型池条目 (由 mso 清单生成), 前两段之后为模型名
         """
         routing = self.config.get("routing", {}) or {}
         key = routing.get(task_type) or routing.get("default") or "deepseek.chat"
-        prov, role = key.split(".", 1)
+        prov, separator, role = key.partition(".")
+        if not separator:
+            role = "chat"
         # 三段式 ref: 主条目用完整 ref 作为池 key (与 fallback_chain 同构)
         if key.count(".") >= 2 and key in self.providers:
             prov = key
@@ -136,7 +138,42 @@ class LLMClient:
             client = self.providers.get(name)
             if client is None:
                 continue
-            yield name, client, self._model_name(name, role)
+            model = self._model_name(name, role)
+            manual_only = self.config.get("routing", {}).get("manual_only", [])
+            if name != prov and model in manual_only:
+                continue
+            yield name, client, model
+
+    def _complete(self, client, **kwargs):
+        from urllib.parse import urlparse
+        host = urlparse(str(getattr(client, "base_url", ""))).hostname
+        if host in ("www.yyapi.cloud", "yyapi.cloud") and kwargs["model"].startswith("claude-"):
+            from llm.claude import complete
+            response = complete(client, **kwargs)
+        else:
+            # API 工具名不支持 MCP 命名空间的点号。仅转换发往接口的副本。
+            aliases = {}
+            def encode(item):
+                fn = item["function"]
+                name = fn["name"]
+                alias = name.replace(".", "__")
+                if aliases.setdefault(alias, name) != name:
+                    raise ValueError("工具名转换后重复")
+                return {**item, "function": {**fn, "name": alias}}
+
+            if kwargs.get("tools"):
+                kwargs["tools"] = [encode(t) for t in kwargs["tools"]]
+            kwargs["messages"] = [
+                {**msg, "tool_calls": [encode(c) for c in msg["tool_calls"]]}
+                if msg.get("tool_calls") else msg for msg in kwargs["messages"]
+            ]
+            response = client.chat.completions.create(stream=False, **kwargs)
+            for call in getattr(response.choices[0].message, "tool_calls", None) or []:
+                call.function.name = aliases.get(call.function.name, call.function.name)
+        message = response.choices[0].message
+        if not (message.content or "").strip() and not getattr(message, "tool_calls", None):
+            raise ValueError("模型返回空消息")
+        return response
 
     # ── 同步调用 (内部) ──────────────────────────────
     def _chat_sync(self, client: OpenAI, model: str, messages: List[Dict],
@@ -146,12 +183,11 @@ class LLMClient:
         t0 = time.perf_counter()
         ctx = usage_ctx or {}
         try:
-            resp = client.chat.completions.create(
+            resp = self._complete(client,
                 model=model,
                 messages=messages,
                 temperature=temperature if temperature is not None else self.temperature,
                 max_tokens=max_tokens if max_tokens is not None else self.max_tokens,
-                stream=False,
             )
         except Exception as e:
             _log_usage(provider=ctx.get("provider", ""), model=model,
@@ -166,9 +202,13 @@ class LLMClient:
                    task_type=ctx.get("task_type", ""))
         return resp.choices[0].message.content.strip()
 
-    def supports_vision(self):
-        name, _, _ = self._resolve()
-        return bool(self.config.get("providers", {}).get(name, {}).get("vision"))
+    def _vision_routes(self):
+        """优先使用 DeepSeek，只有明确支持图像的模型才能收到图片。"""
+        routes = list(self._iter_providers("default"))
+        for name, client, model in sorted(routes, key=lambda r: r[0].split(".")[0] != "deepseek"):
+            cfg = self.config.get("providers", {}).get(name, {})
+            if cfg.get("vision", name == "deepseek" and model == "deepseek-chat") is True:
+                yield name, client, model
 
     def _record_failure(self, name, exc):
         if (getattr(exc, "status_code", None) == 402
@@ -177,17 +217,17 @@ class LLMClient:
             logger.warning("模型 %s 返回余额不足，暂停调用五分钟", name)
 
     async def chat_vision(self, messages):
-        name, role, _ = self._resolve()
-        if not self.supports_vision() or self._cooldown.get(name, 0) > time.monotonic():
-            return ""
-        try:
-            return await asyncio.to_thread(
-                self._chat_sync, self.providers[name], self._model_name(name, role),
-                messages, usage_ctx={"provider": name, "kind": "vision"})
-        except Exception as exc:
-            self._record_failure(name, exc)
-            logger.warning("主模型识图失败，使用独立视觉服务：%s", type(exc).__name__)
-            return ""
+        for name, client, model in self._vision_routes():
+            try:
+                result = await asyncio.to_thread(
+                    self._chat_sync, client, model, messages,
+                    usage_ctx={"provider": name, "kind": "vision"})
+                if result:
+                    return result
+            except Exception as exc:
+                self._record_failure(name, exc)
+                logger.warning("识图模型 %s 调用失败：%s", model, type(exc).__name__)
+        return ""
 
     async def chat(self, messages: List[Dict],
                    temperature: Optional[float] = None,
@@ -218,14 +258,13 @@ class LLMClient:
         t0 = time.perf_counter()
         ctx = usage_ctx or {}
         try:
-            resp = client.chat.completions.create(
+            resp = self._complete(client,
                 model=model,
                 messages=messages,
                 tools=tools,
                 tool_choice="auto",
                 temperature=temperature if temperature is not None else self.temperature,
                 max_tokens=max_tokens if max_tokens is not None else self.max_tokens,
-                stream=False,
             )
         except Exception as e:
             _log_usage(provider=ctx.get("provider", ""), model=model,
@@ -315,40 +354,3 @@ class LLMClient:
             return None
 
     # ── 向量化 (RAG 语义记忆) ────────────────────
-    async def embed_texts(self, texts: List[str]) -> Optional[List[List[float]]]:
-        """文本向量化: 用配置里带 embedding 模型的 provider (DashScope text-embedding-v3, 1024 维)
-
-        - 批量 10 条一次 (DashScope 限制)
-        - 失败返回 None, 调用方降级为纯关键词检索 (FTS5)
-        """
-        texts = [t for t in (texts or []) if t and t.strip()]
-        if not texts:
-            return []
-        client, model_name = None, None
-        for prov_name, prov_cfg in self.config.get("providers", {}).items():
-            m = (prov_cfg.get("models") or {}).get("embedding")
-            if m and prov_name in self.providers:
-                client, model_name = self.providers[prov_name], m
-                break
-        if client is None:
-            logger.warning("[LLM] 未配置可用的 embedding provider")
-            return None
-        try:
-            results: List[List[float]] = []
-            for i in range(0, len(texts), 10):
-                batch = texts[i:i + 10]
-                t0 = time.perf_counter()
-                resp = await asyncio.to_thread(
-                    lambda: client.embeddings.create(model=model_name, input=batch)
-                )
-                _log_usage(provider=prov_name, model=model_name, kind="embedding",
-                           ok=True, latency_ms=int((time.perf_counter() - t0) * 1000),
-                           usage=getattr(resp, "usage", None), task_type="embedding")
-                results.extend([d.embedding for d in resp.data])
-            return results
-        except Exception as e:
-            _log_usage(provider=prov_name, model=model_name, kind="embedding",
-                       ok=False, error=str(e), task_type="embedding")
-            logger.error(f"[LLM] embedding 调用失败: {e}")
-            return None
-            return None

@@ -18,18 +18,19 @@ from openai import OpenAI
 
 from protocols.onebot import OneBotAdapter
 from protocols.web import WebAdapter
-from qzone.qzone_browser import QZoneBrowser, _extract_f_info_text
+from qzone.qzone_browser import QZoneBrowser
+from qzone.details import detail, line
 from core.commands import CommandHandler
 from core.runtime_status import RuntimeStatus
 from proactive.proactive import ProactiveManager
-from profile.profile import ProfileManager
-from services.services import VisionClient, SearchClient, MediaService, set_bot_instance
-from core.progress_reporter import ProgressReporter
+from qq_profile.profile import ProfileManager
+from services.services import SearchClient, MediaService, set_bot_instance
+from core.progress_reporter import ProgressReporter, report_stage
 from llm.llm import LLMClient
 from core.planner import Planner
 from core.message_processor import MessageProcessor
 from core.event_handler import EventHandler
-from core.utils import now_iso, format_time
+from core.utils import now_iso
 from core.memory_store import get_store
 
 logger = logging.getLogger("bot")
@@ -73,16 +74,6 @@ class QQBot:
                     api_key=prov["api_key"],
                     base_url=prov["base_url"],
                 )
-
-        vcfg = self.config.get("vision", {})
-        self.vision_client = None
-        if vcfg.get("enabled") and vcfg.get("api_key"):
-            self.vision_client = OpenAI(
-                api_key=vcfg["api_key"],
-                base_url=vcfg.get(
-                    "base_url", "https://dashscope.aliyuncs.com/compatible-mode/v1"
-                ),
-            )
 
         # 运行状态
         self.running = False
@@ -167,10 +158,6 @@ class QQBot:
             temperature=self.config["llm"]["temperature"],
             max_tokens=self.config["llm"]["max_tokens"],
         )
-        self.vision = VisionClient(
-            vision_client=self.vision_client,
-            model=self.config.get("vision", {}).get("model", "qwen-vl-max"),
-        )
         scfg = self.config.get("search", {})
         self.search = SearchClient(
             api_key=scfg.get("api_key", ""),
@@ -207,7 +194,7 @@ class QQBot:
     @staticmethod
     def _apply_env_to_config(config: Dict):
         """将 .env 中的环境变量注入到 config 中，覆盖空值占位符"""
-        # LLM providers (多模型路由): deepseek 主对话, qwen 容灾/视觉
+        # LLM providers (多模型路由): DeepSeek 主对话
         lcfg = config.setdefault("llm", {})
         providers = lcfg.setdefault("providers", {})
         for name, prov in providers.items():
@@ -219,27 +206,6 @@ class QQBot:
                 models = prov.setdefault("models", {})
                 if not models.get("chat"):
                     models["chat"] = os.getenv("DEEPSEEK_MODEL", "deepseek-chat")
-            elif name == "qwen":
-                # qwen 容灾 provider 复用视觉专属空间的 key / base_url
-                if not prov.get("api_key"):
-                    prov["api_key"] = os.getenv("VISION_API_KEY", "")
-                if not prov.get("base_url"):
-                    prov["base_url"] = os.getenv("VISION_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
-                models = prov.setdefault("models", {})
-                if not models.get("chat"):
-                    models["chat"] = os.getenv("QWEN_MODEL", "qwen-plus")
-                if not models.get("vision"):
-                    models["vision"] = os.getenv("VISION_MODEL", "qwen-vl-max")
-
-        # Vision
-        vcfg = config.get("vision", {})
-        if not vcfg.get("api_key"):
-            vcfg["api_key"] = os.getenv("VISION_API_KEY", "")
-        if not vcfg.get("base_url"):
-            vcfg["base_url"] = os.getenv("VISION_BASE_URL", "https://dashscope.aliyuncs.com/compatible-mode/v1")
-        if not vcfg.get("model"):
-            vcfg["model"] = os.getenv("VISION_MODEL", "qwen-vl-max")
-
         # Search
         scfg = config.get("search", {})
         if not scfg.get("api_key"):
@@ -364,7 +330,7 @@ class QQBot:
             try:
                 asyncio.create_task(self.vector_store.add_message(
                     key, msg["role"], msg["content"], msg["timestamp"],
-                    self.llm.embed_texts,
+                    self.vector_store.embed_texts,
                 ))
             except Exception as e:
                 logger.warning(f"[VEC] 向量同步失败: {e}")
@@ -384,7 +350,7 @@ class QQBot:
         """从 mso 清单生成对话池 (每个 provider.group.model 一个条目)
 
         - 注入 self._llm_clients (OpenAI client) 与 self.config["llm"]["routing"]
-        - vision/embedding 等专用条目不动 (两段式 routing 不受影响)
+        - embedding 等专用条目不动 (两段式 routing 不受影响)
         - 失败仅 warning, 静态 config 池照常工作
         """
         from core.model_pool import build_llm_pool
@@ -460,7 +426,8 @@ class QQBot:
                 logger.info("[VEC] 向量记忆已在配置中关闭")
                 return
             vs = VectorStore(persist_dir=vcfg.get("persist_dir", "vector_db"))
-            await vs.rebuild(self.chat_memory, self.llm.embed_texts)
+            await vs.load_encoder()
+            await vs.rebuild(self.chat_memory, vs.embed_texts)
             self.vector_store = vs
             logger.info(f"[VEC] 语义记忆就绪 (共 {vs.count()} 条)")
         except Exception as e:
@@ -523,7 +490,13 @@ class QQBot:
     # ==================== LLM / 服务封装 ====================
 
     async def _call_vision(self, image_url: str) -> Optional[str]:
-        return await self.vision.describe(image_url)
+        cfg = self.config.get("vision", {})
+        if not cfg.get("enabled") or not image_url:
+            return None
+        return await self.llm.chat_vision([{"role": "user", "content": [
+            {"type": "text", "text": cfg.get("prompt") or "请用中文简洁描述图片，只描述可见事实。"},
+            {"type": "image_url", "image_url": {"url": image_url}},
+        ]}]) or None
 
     async def _web_search(self, query: str, count: int = 5) -> Optional[str]:
         return await self.search.search(query, count)
@@ -703,7 +676,8 @@ class QQBot:
     async def _handle_qzone_feeds(self, target_uin: Optional[str] = None,
                                    mode: str = "self",
                                    user_id: int = 0,
-                                   group_id: Optional[int] = None) -> str:
+                                   group_id: Optional[int] = None, *, latest=False,
+                                   remember=True) -> str:
         """#动态列表 / #空间 <QQ号> / #好友圈
 
         mode:
@@ -711,127 +685,36 @@ class QQBot:
             - "target"        #空间 <QQ号> - 只看某QQ空间里他/她发的
             - "friend_circle" #好友圈 - 公开好友圈所有好友的动态
 
-        user_id/group_id: 用于增量进度消息的发送目标
+        进度通过当前请求的消息渠道发送。
         """
-        browser = await self._ensure_qzone_browser()
-        if not browser:
-            return "QZone: 浏览器初始化失败，请稍后重试"
-
-        # 自识别: 如果 target_uin 是机器人自己, 自动切换为 self 模式
-        if mode == "target" and target_uin:
-            bot_self_id = str(self.config.get("self_id", "") or "")
-            if bot_self_id and target_uin == bot_self_id:
-                logger.info(
-                    f"[QZone] 目标QQ {target_uin} 是机器人自己，切换为 self 模式"
-                )
-                mode = "self"
-                target_uin = None
-
-        # 构建增量进度回调: 每翻一页新数据, 发送 LLM 润色的进度消息
-        async def _on_feeds_progress(entries: list):
-            if not entries:
-                return
-            # 取最新 3 条
-            latest = entries[-3:]
-            summaries = []
-            for e in latest:
-                nickname = (e.get("nickname") or "?").strip()[:10]
-                if not nickname or nickname == "?":
-                    nickname = f"QQ{e.get('uin', '?')}"
-                summary = (e.get("_display_text") or e.get("summary") or "").strip()[:30]
-                if summary:
-                    summaries.append(f"[{nickname}]{summary}")
-            if not summaries:
-                return
-
-            # 尝试调用 LLM 生成自然评价
-            try:
-                prompt = (
-                    f"你正在帮用户翻QQ空间动态。目前翻到{len(entries)}条，"
-                    f"最新的是：{' | '.join(summaries[:3])}。"
-                    f"请用一句话（15-25字）自然地告诉用户进展，"
-                    f"可以评价内容特点或表达继续翻的决心。"
-                    f"直接输出一句话，不要加引号。"
-                )
-                llm_msg = await self.llm.chat([
-                    {"role": "user", "content": prompt}
-                ])
-                if llm_msg and llm_msg.strip():
-                    msg = llm_msg.strip()
-                else:
-                    raise Exception("empty LLM response")
-            except Exception:
-                # 降级为模板拼接
-                msg = f"正在翻空间动态... 目前看到 {len(entries)} 条了:\n" + "\n".join(
-                    f"  {s}" for s in summaries
-                )
-
-            try:
-                if group_id:
-                    await self._send_group_msg(group_id, msg)
-                elif user_id:
-                    await self._send_private_msg(user_id, msg)
-            except Exception:
-                pass
-
+        if mode == "target" and not str(target_uin or "").isdigit():
+            return "QZone: 缺少有效的目标 QQ 号。"
         try:
-            entries = await browser.get_feeds(
-                20, target_uin=target_uin, mode=mode, max_scroll=20,
-                on_progress=_on_feeds_progress if (user_id or group_id) else None
-            )
+            report_stage("正在连接 QQ 空间")
+            async with asyncio.timeout(25):
+                browser = await self._ensure_qzone_browser()
+                if not browser:
+                    return "QZone: 无法连接空间，请检查 NapCat 登录状态。"
+                entries = await browser.get_feeds(20, target_uin=target_uin, mode=mode)
             if not entries:
-                if mode == "friend_circle":
-                    return "QZone: 好友圈暂无可见动态 (可尝试查看具体好友的个人空间)"
-                who = f"QQ {target_uin} " if target_uin else ""
-                return f"QZone: {who}暂无可见动态 (用户可能未发布公开说说, 或隐私设置限制了访问)"
-
-            lines = []
-            if mode == "friend_circle":
-                lines.append("=== QQ空间 好友圈 最近动态 ===")
-            elif target_uin:
-                lines.append(f"=== QQ {target_uin} 空间 最近动态 ===")
-            else:
-                lines.append("=== QQ空间 最近动态 ===")
-            count = 0
-            for entry in entries:
-                if not isinstance(entry, dict):
-                    continue
-                # 内容: 优先用预存的 _display_text, 否则重新解析
-                content = entry.get("_display_text", "").strip()
-                if not content:
-                    content = entry.get("summary", "").strip()
-                if not content:
-                    content = _extract_f_info_text(entry.get("html", ""))
-                if not content:
-                    content = "(空)"
-
-                nickname = entry.get("nickname", "匿名") or "匿名"
-                time_str = format_time(
-                    entry.get("abstime", ""), entry.get("feedstime", "")
-                )
-
-                flags = []
-                if entry.get("pic") or entry.get("image") or entry.get("hasPic"):
-                    flags.append("📷")
-                if entry.get("rt_tid") or entry.get("rt_"):
-                    flags.append("🔁")
-                flag_str = f" {'/'.join(flags)}" if flags else ""
-
-                count += 1
-                content_short = content[:80] + ("…" if len(content) > 80 else "")
-                if time_str:
-                    lines.append(
-                        f"  {count}. [{nickname}]{flag_str} {content_short}  ({time_str})"
-                    )
-                else:
-                    lines.append(f"  {count}. [{nickname}]{flag_str} {content_short}")
-
-            if count == 0:
-                lines.append("  (过滤后未找到真实动态)")
+                return "QZone: 这次没有读取到匹配的动态，无法判断是否发布过。"
+            logger.info("[QZone列表] %s 读取到 %d 条", mode, len(entries))
+            report_stage(f"已读取 {len(entries)} 条动态，正在整理回复")
+            if latest:
+                return await detail(self, entries[0])
+            if remember:
+                self.command_handler.recent.save(user_id, group_id, entries)
+            title = "好友圈" if mode == "friend_circle" else f"QQ {target_uin or '机器人'} 空间"
+            lines = [f"=== {title} 最近动态 ==="]
+            if remember:
+                lines.append("10 分钟内发 #动态详情 1 看第 1 条全文和配图解读")
+            lines.extend(f"{n}. {line(entry, preview=remember)}" for n, entry in enumerate(entries, 1))
             return "\n".join(lines)
+        except TimeoutError:
+            return "QZone: 空间加载超时，未能确认动态。"
         except Exception as e:
-            logger.error(f"[QZone列表] 异常: {e}")
-            return f"QZone: 查询失败: {e}"
+            logger.warning("空间查询失败 %s", type(e).__name__)
+            return "QZone: 空间页面读取失败，未能确认动态。"
 
     # ==================== 主循环 ====================
 
@@ -928,8 +811,6 @@ class QQBot:
         self._bg_started = True
         logger.info("连接成功, 初始化核心...")
         await self._init_profile_cache()
-        # 后台生成进度消息池 (不阻塞主流程)
-        asyncio.create_task(self.progress.init_pool())
         await self._start_background_tasks()
 
     async def _on_message(self, message):

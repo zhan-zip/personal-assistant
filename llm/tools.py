@@ -497,7 +497,7 @@ async def _exec_todo_tool(bot, tool_name: str, arguments: Dict, user_id: int) ->
 
 async def execute_tool(bot: "QQBot", tool_name: str,
                        arguments: Dict[str, Any],
-                       user_id: int = 0) -> str:
+                       user_id: int = 0, *, latest=False) -> str:
     """执行单个工具, 返回结果文本 (给 LLM)
 
     Args:
@@ -815,7 +815,7 @@ async def execute_tool(bot: "QQBot", tool_name: str,
                             pass
             result = await bot._handle_qzone_feeds(
                 target_uin=target_uin, mode=mode,
-                user_id=user_id,
+                user_id=user_id, latest=latest, remember=False,
             )
             return result or "[QZone 未返回动态]"
 

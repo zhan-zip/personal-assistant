@@ -11,6 +11,8 @@ import time
 from pathlib import Path
 from typing import Optional, List, Dict, Set, Callable, Awaitable
 
+from core.progress_reporter import report_stage
+from qzone.details import body, pictures
 from core.utils import strip_html, format_time, now_iso
 
 logger = logging.getLogger("qzone_browser")
@@ -20,18 +22,6 @@ FEEDS_CACHE_FILE = Path(__file__).parent / "qzone_feeds.json"
 # 真实动态 appid 与需要排除的广告/系统 appid
 AD_APPIDS = {"6600", "7098", "5"}
 SYSTEM_APPIDS = {"6405"}  # 系统通知/黄钻/会员等
-
-# QZone 翻页 / 列表接口关键词 (任一命中即拦截)
-FEEDS_URL_KEYWORDS = (
-    "feeds3_html_more",
-    "cgi-bin/feeds",
-    "cgi-bin/feeds3",
-    "emotion_cgi_get_feeds",
-    "icenter_getfeeds",
-    "emotion_cgi_",
-    "cgi-bin/emotion",
-)
-
 
 def _compute_g_tk(skey: str) -> int:
     h = 5381
@@ -81,7 +71,6 @@ class QZoneBrowser:
         self._playwright = None
         self._uin: str = ""
         self._initialized = False
-        self._feed_url = "https://user.qzone.qq.com/{uin}/infocenter"
 
     async def init(self, raw_cookies: str, uin: str) -> bool:
         """用 NapCat 提供的 cookies + uin 初始化浏览器会话"""
@@ -144,37 +133,7 @@ class QZoneBrowser:
             await self._context.add_cookies(cookie_list)
             self._page = await self._context.new_page()
 
-            # 访问 QZone 主页验证登录 (带重试)
-            ok = False
-            for attempt in range(3):
-                try:
-                    await self._page.goto(
-                        "https://user.qzone.qq.com/", timeout=20000, wait_until="domcontentloaded"
-                    )
-                    await asyncio.sleep(3)
-                    page_url = self._page.url
-                    page_title = await self._page.title()
-                    logger.info(
-                        f"[QZoneBrowser] 初始化页面 (尝试{attempt+1}): "
-                        f"title={page_title} url={page_url[:80]}"
-                    )
-
-                    if "login" in page_url.lower() or "登录" in page_title:
-                        logger.warning(
-                            f"[QZoneBrowser] 尝试{attempt+1}: 页面跳转到登录页"
-                        )
-                        continue
-                    ok = True
-                    break
-                except Exception as e:
-                    logger.warning(f"[QZoneBrowser] 尝试{attempt+1} 失败: {e}")
-                    await asyncio.sleep(2)
-
-            if not ok:
-                logger.error("[QZoneBrowser] 所有尝试都失败 (登录态无效或网络问题)")
-                await self._cleanup()
-                return False
-
+            # 具体读写操作打开对应页面，避免重复加载主页。
             self._initialized = True
             logger.info("[QZoneBrowser] 初始化完成")
             return True
@@ -507,361 +466,145 @@ class QZoneBrowser:
 
     # ===== 看动态 =====
 
-    # 三种模式 URL 模板
-    SELF_FEED_URL_TPL = "https://user.qzone.qq.com/{uin}/infocenter"
-    # target 模式也用 infocenter: 目标页 API 格式不稳定 (HTML而非JSONP)
-    # infocenter 的 DOM 抓取和 API 拦截更可靠，只需按 uin 过滤
-    TARGET_FEED_URL_TPL = "https://user.qzone.qq.com/{uin}/infocenter"
-    # 好友圈入口
-    FRIEND_CIRCLE_URL = "https://user.qzone.qq.com/main"
-    # 移动端 QZone 目标用户动态列表 (fallback: 直接访问目标用户空间获取更久远动态)
-    MOBILE_TARGET_FEED_URL = "https://mobile.qzone.qq.com/list?uin={uin}&g_f=2000000103"
+    @staticmethod
+    def _personal_entries(rows, owner):
+        """只接收目标作者的说说。保留没有正文的图片和转发。"""
+        entries = []
+        for row in rows:
+            if not isinstance(row, dict) or str(row.get("uin")) != owner:
+                continue
+            text = body(row)
+            original = row.get("rt_con") or {}
+            forwarded = body(original) if isinstance(original, dict) else str(original)
+            if forwarded or row.get("rt_tid") or row.get("rt_uin"):
+                name = row.get("rt_uinname") or ""
+                label = f"[转发自 {name}]" if name else "[转发]"
+                text = f"{text} {label} {forwarded or '[未读到原文]'}".strip()
+                if str(row.get("rt_has_more_con")) in ("1", "True"):
+                    text += " [原文未展开]"
+            if str(row.get("has_more_con")) in ("1", "True"):
+                text += " [正文未展开]"
+            urls, count = pictures(row)
+            if not urls and isinstance(original, dict):
+                urls, other_count = pictures(original)
+                count = max(count, other_count)
+            picture = bool(count or row.get("hasPic"))
+            stamp = str(row.get("created_time") or "")
+            entries.append(dict(
+                uin=owner, key=row.get("tid"), nickname=row.get("name") or "空间用户",
+                abstime=int(stamp) if stamp.isdigit() else 0, feedstime=row.get("createTime"),
+                _display_text=text or ("[图片]" if picture else "[未读取到正文]"),
+                hasPic=picture, picture_urls=urls, picture_count=count, rt_tid=row.get("rt_tid")))
+        entries.sort(key=lambda e: e["abstime"], reverse=True)
+        return QZoneBrowser._dedupe_entries(entries)
 
-    async def get_feeds(self, count: int = 20, max_scroll: int = 10,
-                        target_uin: Optional[str] = None,
-                        mode: str = "self",
-                        on_progress: Optional[Callable[[List[Dict]], Awaitable[None]]] = None) -> List[Dict]:
-        """获取动态列表
+    async def _personal_feeds(self, page, owner):
+        from playwright.async_api import TimeoutError as PageTimeout
+        from urllib.parse import urlsplit
 
-        mode:
-            - "self"          看自己 QQ 空间 (默认), 过滤 e.uin == 自己
-            - "target"        看某个 QQ 的空间, 过滤 e.uin == target_uin
-            - "friend_circle" 好友圈 (公开/可看的好友动态), 不按 uin 过滤
+        def match(response):
+            url = urlsplit(response.url)
+            return url.hostname == "user.qzone.qq.com" and "emotion_cgi_msglist" in url.path
 
-        on_progress: 增量回调, 每解析完一页新数据后调用, 传入当前所有已解析的条目列表
-                     用于向用户发送"已经翻到了xxx的内容"等进度提示
-
-        改进点:
-        1. 同时拦截多种 URL 模式 (feeds3_html_more / cgi-bin/feeds / emotion_cgi_get_feeds / icenter_getfeeds)
-        2. 多次滚动 + 等待 + 检查新增条数, 直到拿够或滚到底
-        3. 解析失败时回退到 DOM 抓取 (DOM 抓取独立作为兜底, 即使拦截成功也合并)
-        4. 提取内容时优先用 _extract_f_info_text (正确解码 \x3C 等)
-        5. 正确的 fct_/feed_ id 正则: 6 个数字段 (uin, appid, ?, abstime, ?, ?)
-        6. 过滤空内容 / 无效 uin 的条目 (这些是 BANNER / 直播 / 推荐位)
-        """
-        if not self._initialized or not self._page:
-            return []
-
-        # 根据 mode 决定 URL 和过滤目标
-        # 所有模式都走 bot 自己的 infocenter（bot 的聚合流）
-        # self 模式按 bot uin 过滤, target 模式按 target_uin 过滤, friend_circle 不过滤
-        uin = self._uin
-        if mode == "friend_circle":
-            feed_url = self.SELF_FEED_URL_TPL.format(uin=uin)
-            target_uin_str = ""  # 不过滤 uin
-        elif mode == "target" and target_uin:
-            # target 模式: 走 bot 的 infocenter 聚合流，按 target_uin 过滤
-            # （目标用户空间主页只返回个人资料，不返回动态列表；infocenter 通过大量滚动可加载历史动态）
-            feed_url = self.SELF_FEED_URL_TPL.format(uin=uin)
-            target_uin_str = str(target_uin)
-        else:
-            # self 或 target 但没传 target_uin
-            feed_url = self.SELF_FEED_URL_TPL.format(uin=uin)
-            target_uin_str = str(uin)
-
+        report_stage("正在打开个人说说页")
         try:
-            intercepted: List[Dict] = []
-            seen_urls: Set[str] = set()
+            async with page.expect_response(match, timeout=15000) as pending:
+                await page.goto(f"https://user.qzone.qq.com/{owner}/311",
+                                wait_until="commit", timeout=12000)
+                report_stage("个人空间已打开，正在等说说列表加载")
+            response = await pending.value
+            if response.ok:
+                data = await asyncio.to_thread(self._parse_jsonp, await response.text())
+                if isinstance(data, dict) and data.get("code") in (0, "0"):
+                    rows = data.get("msglist")
+                    if isinstance(rows, list):
+                        entries = self._personal_entries(rows, owner)
+                        if entries:
+                            return entries
+        except PageTimeout:
+            logger.info("个人说说列表加载超时，检查页面已显示的内容")
 
-            def _on_response(response):
-                url = response.url
-                if not any(kw in url for kw in FEEDS_URL_KEYWORDS):
-                    return
-                if url in seen_urls:
-                    return
-                seen_urls.add(url)
-                asyncio.create_task(self._capture_feed_response(response, intercepted, url))
+        report_stage("列表未返回有效记录，正在检查页面显示的说说")
+        for frame in page.frames:
+            if "mood" not in frame.url:
+                continue
+            rows = await frame.locator(".feed[data-tid][data-uin]").evaluate_all("""
+                items => items.map(el => ({
+                    tid: el.dataset.tid, uin: el.dataset.uin,
+                    content: el.querySelector('.content')?.innerText,
+                    createTime: el.querySelector('.c_tx3')?.innerText,
+                    pic: Array.from(el.querySelectorAll('.img-attachments img, .img-box img'), img => img.dataset.src || img.src)
+                }))
+            """)
+            entries = self._personal_entries(rows, owner)
+            if entries:
+                return entries
+        return []
 
-            self._page.on("response", _on_response)
-
-            try:
-                # 始终显式 goto 目标页, 不用 reload —
-                # publish 之后页面可能跳到详情页, reload() 刷新错页面拿不到 feeds
-                logger.info(
-                    f"[QZone列表] mode={mode} goto {feed_url} "
-                    f"(target_uin={target_uin or 'self'})"
-                )
-                await self._page.goto(
-                    feed_url, wait_until="domcontentloaded", timeout=20000
-                )
-                await asyncio.sleep(4)
-
-                # 多次滚动拉取翻页, 直到拿够或滚到底
-                prev_count = -1
-                no_change_rounds = 0
-                last_progress_count = 0  # 用于增量进度: 上次通知时的条目数
-                for i in range(max_scroll):
-                    # 同时按 End 和 PageDown, 兼容不同前端
-                    await self._page.keyboard.press("End")
-                    await asyncio.sleep(0.5)
-                    await self._page.keyboard.press("PageDown")
-                    await asyncio.sleep(2.0)
-                    cur_count = len(intercepted)
-                    logger.info(f"[QZone列表] 第 {i + 1} 次滚动, 已拦截 {cur_count} 个响应")
-
-                    # 增量进度回调: 每 2 轮滚动主动从 DOM 抓取
-                    # 不再依赖 JSONP 解析 (QZone JSONP 格式不稳定, 经常解析失败)
-                    if on_progress and i % 2 == 0:
-                        current = await self._scrape_feeds_from_dom()
-                        # 简单过滤目标 uin
-                        if target_uin_str:
-                            current = [
-                                e for e in current
-                                if str(e.get("uin", "")).strip() == target_uin_str
-                            ]
-                        current = self._dedupe_entries(current)
-                        if len(current) > last_progress_count:
-                            await on_progress(current)
-                            last_progress_count = len(current)
-
-                    if cur_count == prev_count:
-                        no_change_rounds += 1
-                        if no_change_rounds >= 2:
-                            break
-                    else:
-                        no_change_rounds = 0
-                    prev_count = cur_count
-            finally:
-                try:
-                    self._page.remove_listener("response", _on_response)
-                except Exception:
-                    pass
-            logger.info(f"[QZone列表] 滚动结束, 共拦截 {len(intercepted)} 个响应")
-
-            entries = self._collect_entries(intercepted)
-
-            # 兜底: DOM 抓取, 即使网络拦截成功也合并 (能拿更多)
-            try:
-                dom_entries = await self._scrape_feeds_from_dom()
-                if dom_entries:
-                    entries.extend(dom_entries)
-            except Exception as e:
-                logger.warning(f"[QZone列表] DOM 抓取异常: {e}")
-
-            # 去重 (uin + key)
-            entries = self._dedupe_entries(entries)
-
-            # 关键过滤: 只保留目标用户的动态 (好友圈模式不按 uin 过滤).
-            # 之前没过滤时, 拦截到的 feeds 包含好友圈所有用户的动态,
-            # 显示成"自己的空间里有 14 条"是错的.
-            before_filter = len(entries)
-            if target_uin_str:
-                # 调试：打印前 5 条条目的 uin/nickname, 帮助诊断过滤失败问题
-                sample_uins = []
-                for e in entries[:5]:
-                    euin = str(e.get("uin", "")).strip()
-                    enick = e.get("nickname", "")
-                    ekey = e.get("key", "")[:16]
-                    sample_uins.append(f"  uin={euin!r} nick={enick!r} key={ekey}")
-                logger.info(
-                    f"[QZone列表] 过滤前 uin 采样 (共{len(entries)}条):\n"
-                    + "\n".join(sample_uins)
-                )
-                entries = [
-                    e for e in entries
-                    if str(e.get("uin", "")).strip() == target_uin_str
-                ]
-                logger.info(
-                    f"[QZone列表] uin 过滤: {before_filter} → {len(entries)} 条 "
-                    f"(目标 uin={target_uin_str})"
-                )
-            else:
-                logger.info(
-                    f"[QZone列表] 好友圈模式: 不过滤 uin, 共 {len(entries)} 条"
-                )
-
-            # 过滤广告/系统通知
-            filtered = [e for e in entries
-                        if str(e.get("appid", "")) not in AD_APPIDS
-                        and str(e.get("appid", "")) not in SYSTEM_APPIDS]
-
-            # 过滤无效条目: 无 uin 或内容全空
-            valid = []
-            skipped_no_uin = 0
-            skipped_no_content = 0
-            for e in filtered:
-                if not str(e.get("uin", "")).strip():
-                    skipped_no_uin += 1
-                    continue
-                summary = (e.get("summary") or "").strip()
-                if not summary:
-                    summary = _extract_f_info_text(e.get("html", ""))
-                if not summary:
-                    skipped_no_content += 1
-                    continue
-                e["_display_text"] = summary
-                valid.append(e)
-            if skipped_no_uin or skipped_no_content:
-                logger.info(
-                    f"[QZone列表] valid 过滤: 跳过 {skipped_no_uin} 条(无uin) "
-                    f"+ {skipped_no_content} 条(无内容)"
-                )
-
-            # 按 abstime 倒序 (最新在前), 避免老动态被推到前面
-            valid.sort(key=lambda e: int(str(e.get("abstime", "0")) or 0), reverse=True)
-
-            logger.info(
-                f"[QZone列表] 共解析 {len(entries)} 条, 过滤后 {len(filtered)} 条, "
-                f"有效 {len(valid)} 条, 返回前 {count} 条"
-            )
-
-            # Fallback: target 模式下 infocenter 无目标用户条目时,
-            # 尝试移动端 QZone 页面直接访问目标用户动态列表
-            # (infocenter 聚合流可能不包含过于久远的动态)
-            if (
-                mode == "target"
-                and target_uin
-                and not valid
-                and intercepted
-            ):
-                logger.info(
-                    f"[QZone列表] infocenter 无目标用户条目, "
-                    f"尝试移动端 fallback (uin={target_uin})"
-                )
-                mobile_valid = await self._get_feeds_via_mobile(
-                    str(target_uin)
-                )
-                if mobile_valid:
-                    logger.info(
-                        f"[QZone列表] mobile fallback 成功: "
-                        f"获取到 {len(mobile_valid)} 条有效动态"
-                    )
-                    return mobile_valid[:count]
-                else:
-                    logger.info("[QZone列表] mobile fallback 也无结果")
-
-            return valid[:count]
-        except Exception as e:
-            logger.error(f"[QZone列表] 异常: {e}")
-            return []
-
-    async def _get_feeds_via_mobile(
-        self, target_uin: str, max_scroll: int = 8
-    ) -> List[Dict]:
-        """Fallback: 通过移动端 QZone 页面直接访问目标用户动态列表
-
-        当 infocenter 因动态过于久远无法返回目标用户条目时，
-        尝试直接访问 mobile.qzone.qq.com/list?uin={target_uin}
-        绕过 infocenter 聚合流的时间限制。
-        """
-        if not self._page:
-            return []
-
-        feed_url = self.MOBILE_TARGET_FEED_URL.format(uin=target_uin)
-        logger.info(
-            f"[QZone列表] [mobile fallback] 尝试移动端: {feed_url}"
-        )
-
+    async def get_feeds(self, count=20, max_scroll=3, target_uin=None, mode="self"):
+        """个人页只查目标说说，好友圈只读聚合流。每次使用独立标签页。"""
+        if not self._initialized:
+            raise RuntimeError("空间浏览器未初始化")
+        page = await self._context.new_page()
         try:
-            intercepted: List[Dict] = []
-            seen_urls: Set[str] = set()
+            if mode == "friend_circle":
+                return await self._friend_feeds(page, count, max_scroll)
+            owner = str(self._uin if mode == "self" else target_uin)
+            if mode not in ("self", "target") or not owner.isdigit():
+                raise ValueError("无效的查询对象")
+            return (await self._personal_feeds(page, owner))[:count]
+        finally:
+            await page.close()
 
-            def _on_response(response):
-                url = response.url
-                if not any(kw in url for kw in FEEDS_URL_KEYWORDS):
-                    return
-                if url in seen_urls:
-                    return
-                seen_urls.add(url)
-                asyncio.create_task(
-                    self._capture_feed_response(response, intercepted, url)
-                )
+    async def _friend_feeds(self, page, count, max_scroll):
+        responses = []
+        def observe(response):
+            if any(key in response.url for key in ("feeds3_html_more", "cgi-bin/feeds",
+                                                    "emotion_cgi_get_feeds", "icenter_getfeeds")):
+                responses.append(response)
 
-            self._page.on("response", _on_response)
-
-            try:
-                await self._page.goto(
-                    feed_url, wait_until="domcontentloaded", timeout=20000
-                )
-                await asyncio.sleep(4)
-
-                # 移动端页面滚动
-                prev_count = -1
-                no_change_rounds = 0
-                for i in range(max_scroll):
-                    await self._page.keyboard.press("End")
-                    await asyncio.sleep(0.5)
-                    await self._page.keyboard.press("PageDown")
-                    await asyncio.sleep(2.0)
-                    cur_count = len(intercepted)
-                    logger.info(
-                        f"[QZone列表] [mobile fallback] 第{i+1}次滚动, "
-                        f"已拦截 {cur_count} 个响应"
-                    )
-                    if cur_count == prev_count:
-                        no_change_rounds += 1
-                        if no_change_rounds >= 2:
-                            break
-                    else:
-                        no_change_rounds = 0
-                    prev_count = cur_count
-            finally:
+        report_stage("正在打开好友动态")
+        page.on("response", observe)
+        await page.goto(f"https://user.qzone.qq.com/{self._uin}/infocenter",
+                        wait_until="domcontentloaded", timeout=12000)
+        from playwright.async_api import TimeoutError as PageTimeout
+        try:
+            selector = ".f-single, [data-feed-id], .feed-item, li[id^=fct_]"
+            await page.locator(selector).first.wait_for(state="attached", timeout=5000)
+        except PageTimeout:
+            report_stage("正在检查好友动态列表响应")
+        seen = []
+        for i in range(max_scroll + 1):
+            seen.extend(await self._scrape_feeds_from_dom(page))
+            batch, responses = responses, []
+            for response in batch:
                 try:
-                    self._page.remove_listener("response", _on_response)
-                except Exception:
-                    pass
-
-            logger.info(
-                f"[QZone列表] [mobile fallback] 滚动结束, "
-                f"共拦截 {len(intercepted)} 个响应"
-            )
-
-            # 从拦截响应中提取条目
-            entries = self._collect_entries(intercepted)
-
-            # DOM 兜底
-            try:
-                dom_entries = await self._scrape_feeds_from_dom()
-                if dom_entries:
-                    entries.extend(dom_entries)
-            except Exception as e:
-                logger.warning(f"[QZone列表] [mobile fallback] DOM 抓取异常: {e}")
-
-            # 去重
-            entries = self._dedupe_entries(entries)
-
-            # 按 target_uin 过滤
-            target_uin_str = str(target_uin)
-            before = len(entries)
-            entries = [
-                e for e in entries
-                if str(e.get("uin", "")).strip() == target_uin_str
-            ]
-            logger.info(
-                f"[QZone列表] [mobile fallback] uin过滤: "
-                f"{before} → {len(entries)} 条 (目标 uin={target_uin_str})"
-            )
-
-            # 过滤广告/系统通知
-            entries = [
-                e for e in entries
-                if str(e.get("appid", "")) not in AD_APPIDS
-                and str(e.get("appid", "")) not in SYSTEM_APPIDS
-            ]
-
-            # 过滤无效条目
+                    text = await response.text()
+                    if text:
+                        seen.extend(await asyncio.to_thread(self._collect_entries, [{"text": text}]))
+                except Exception as exc:
+                    logger.debug("好友动态响应不可读 %s", type(exc).__name__)
+            seen = self._dedupe_entries(seen)
             valid = []
-            for e in entries:
-                if not str(e.get("uin", "")).strip():
+            for entry in seen:
+                if str(entry.get("uin") or "").strip() in ("", "0"):
                     continue
-                summary = (e.get("summary") or "").strip()
-                if not summary:
-                    summary = _extract_f_info_text(e.get("html", ""))
-                if not summary:
+                if str(entry.get("appid")) in AD_APPIDS | SYSTEM_APPIDS:
                     continue
-                e["_display_text"] = summary
-                valid.append(e)
-
-            valid.sort(
-                key=lambda e: int(str(e.get("abstime", "0")) or 0), reverse=True
-            )
-            logger.info(
-                f"[QZone列表] [mobile fallback] 最终有效: {len(valid)} 条"
-            )
-            return valid
-        except Exception as e:
-            logger.error(f"[QZone列表] [mobile fallback] 异常: {e}")
-            return []
+                text = entry.get("summary") or _extract_f_info_text(entry.get("html") or "")
+                urls, count_pics = pictures(entry)
+                entry.update(picture_urls=urls, picture_count=count_pics, hasPic=bool(count_pics or entry.get("hasPic")))
+                if text or entry.get("hasPic"):
+                    entry["_display_text"] = text or "[图片]"
+                    valid.append(entry)
+            if len(valid) >= count or i == max_scroll:
+                break
+            report_stage(f"已读到 {len(valid)} 条好友动态，正在第 {i+1} 次翻页")
+            await page.keyboard.press("End")
+            await asyncio.sleep(1.5)
+        valid.sort(key=lambda e: int(e["abstime"]) if str(e.get("abstime")).isdigit() else 0,
+                   reverse=True)
+        return valid[:count]
 
     @staticmethod
     def _dedupe_entries(entries: List[Dict]) -> List[Dict]:
@@ -875,7 +618,7 @@ class QZoneBrowser:
         for e in entries:
             if not isinstance(e, dict):
                 continue
-            key = str(e.get("key", ""))
+            key = str(e.get("key") or "")
             uin = str(e.get("uin", "")).strip()
             if not key:
                 continue
@@ -923,7 +666,7 @@ class QZoneBrowser:
             all_entries.extend(entries(data))
         return all_entries
 
-    async def _scrape_feeds_from_dom(self) -> List[Dict]:
+    async def _scrape_feeds_from_dom(self, page) -> List[Dict]:
         """兜底: 直接从 DOM 抓取动态条目
 
         覆盖多种 QZone DOM 结构:
@@ -933,7 +676,7 @@ class QZoneBrowser:
         - li[id^="fct_"], li[id^="feed_"]  (按 id 前缀匹配)
         """
         try:
-            result = await self._page.evaluate(r"""
+            result = await page.evaluate(r"""
                 () => {
                     // 多选择器兜底，按优先级尝试
                     const SELECTORS = [
@@ -1016,11 +759,18 @@ class QZoneBrowser:
                             || node.querySelector('[class*="name"]');
                         if (nick) nickname = nick.textContent.trim();
 
-                        // 是否有图
-                        const hasPic = !!(
-                            node.querySelector('.f-img, .f-pic, img[src*="qpic"]')
-                            || node.querySelector('img')
-                        );
+                        // 只采集正文附件，排除头像、评论、表情和视频封面
+                        const pic = Array.from(new Set(Array.from(node.querySelectorAll(
+                            '.f-single-content .img-box img:not(.video-img), .f-img img, .f-pic img, .img-attachments img'
+                        )).filter(img => !img.closest('.mod-comments, .user-pto, .f-video-wrap'))
+                          .map(img => img.dataset.src || img.getAttribute('data-original') || img.src)
+                          .filter(Boolean)));
+                        const infos = [...node.querySelectorAll('.f-info')];
+                        if (infos.length > 1) summary = infos.map(i => i.innerText.trim()).join(' [转发] ');
+                        const meta = node.querySelector('[data-origtid]');
+                        if (meta && meta.dataset.origtid && meta.dataset.origtid !== '0'
+                            && meta.dataset.origtid !== meta.dataset.tid && infos.length < 2)
+                            summary = '[转发] ' + summary;
 
                         // 如果没有提取到 uin，尝试从昵称链接推断
                         if (!uin) {
@@ -1036,7 +786,7 @@ class QZoneBrowser:
                         if (summary || key) {
                             out.push({
                                 uin, appid, key, abstime, nickname, summary,
-                                hasPic,
+                                pic, hasPic: pic.length > 0,
                                 html: fInfo ? (fInfo.outerHTML || '') : '',
                                 _source: 'dom',
                             });
@@ -1079,14 +829,6 @@ class QZoneBrowser:
             logger.warning(f"[QZone列表] DOM 抓取失败: {e}")
             return []
 
-    async def _capture_feed_response(self, response, store: List[Dict], url: str):
-        try:
-            text = await response.text()
-            store.append({"url": url, "text": text})
-            logger.info(f"[QZone列表] 拦截到 feeds API! len={len(text)}")
-        except Exception as e:
-            logger.warning(f"[QZone列表] 拦截失败: {e}")
-
     @staticmethod
     def _parse_jsonp(text: str) -> Optional[Dict]:
         """解析 JSONP: _Callback({...}); 或纯 JSON
@@ -1124,6 +866,10 @@ class QZoneBrowser:
 
         def _try_parse_json(json_str: str) -> Optional[Dict]:
             """尝试多种方式解析 JSON 字符串"""
+            try:
+                return json.loads(json_str)
+            except json.JSONDecodeError:
+                pass
             # 预处理: json5 不支持 JS 字面量 undefined / NaN
             # 覆盖所有上下文: :undefined / [undefined / ,undefined / undefined,
             preprocessed = re.sub(r'([:\[,])\s*undefined\b', r'\1null', json_str)

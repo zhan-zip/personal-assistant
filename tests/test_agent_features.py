@@ -82,19 +82,31 @@ async def test_planner():
 
 async def test_media_and_search():
     b = _new_bot()
-    b.vision_client = object()
     b._download_image_from_qq = AsyncMock(return_value="data:image/png;base64,TEST")
     b._call_vision = AsyncMock(return_value="红色")
-    b.llm = SimpleNamespace(supports_vision=lambda: True, chat_vision=AsyncMock(return_value="直出"),
+    b.llm = SimpleNamespace(chat_vision=AsyncMock(return_value="直出"),
                             chat_with_tools=AsyncMock(return_value=SimpleNamespace(content="备用", tool_calls=[])))
-    msg = Message("web", "web:1", "1", images=[{}])
+    msg = Message("web", "web:1", "1", images=[{}], text="图中是什么？")
     await b.message_processor.process(msg)
     assert b.sent[-1][-1] == "直出" and not b._call_vision.called
+    assert str(b.llm.chat_vision.call_args).count("图中是什么？") == 1
+    assert "data:image/png;base64,TEST" in str(b.llm.chat_vision.call_args)
     b.llm.chat_vision.return_value = ""
     await b.message_processor.process(msg)
-    assert b.sent[-1][-1] == "备用" and b._call_vision.called
+    assert "没有可用的识图模型" in b.sent[-1][-1] and not b._call_vision.called
     assert "base64" not in str(b.chat_memory)
-    assert "红色" in str(b.llm.chat_with_tools.call_args)
+    b.llm.chat_with_tools.assert_not_called()
+    from services.services import MediaService
+    media = MediaService(b)
+    b._send_ws_request = AsyncMock(return_value={"type": "jpg", "data": "TEST"})
+    assert await media.download_qq_image({"file": "图片"}) == "data:image/jpeg;base64,TEST"
+    b._send_ws_request.return_value = "data:image/png;base64,TEST"
+    assert await media.download_qq_image({"file": "图片"}) == b._send_ws_request.return_value
+    for raw, kind in [("/9j/AA==", "jpeg"), ("R0lGODlh", "gif"),
+                      ("iVBORw0KGgo=", "png"), ("UklGRgAAAABXRUJQ", "webp")]:
+        for value in (raw, {"type": "png", "data": raw}):
+            b._send_ws_request.return_value = value
+            assert await media.download_qq_image({"file": "图片"}) == f"data:image/{kind};base64,{raw}"
     b._web_search = AsyncMock(return_value=None)
     news = ProactiveManager(b)
     assert await news._ai_news({}) == ""
@@ -110,6 +122,84 @@ async def test_media_and_search():
             {"results": []}, {"code": 200, "data": {"pages": [{"title": "博查"}]}}]
         assert "摘要" in await client.search("查询")
         assert "博查" in await client.search("查询")
+
+
+async def test_native_routes():
+    from llm.claude import make_payload
+
+    route = "YYAPI.group.claude-sonnet-4-6"
+    slow = "YYAPI.group.claude-sonnet-5"
+    config = {
+        "providers": {
+            "deepseek": {"models": {"chat": "deepseek-chat"}},
+            route: {"vision": True}, slow: {"vision": True},
+            "backup": {"vision": False, "models": {"chat": "text-only"}},
+        },
+        "routing": {"default": "deepseek.chat", "fallback_chain": ["backup", slow, route],
+                    "manual_only": ["claude-sonnet-5"]},
+    }
+    client = SimpleNamespace(base_url="https://www.yyapi.cloud/v1/", api_key="测试")
+    llm = LLMClient({"deepseek": Mock(), route: client, slow: client, "backup": Mock()}, config)
+    assert [r[0] for r in llm._vision_routes()] == ["deepseek", route]
+    config["routing"]["default"] = "deepseek"
+    assert next(llm._iter_providers("default"))[2] == "deepseek-chat"
+    config["routing"]["default"] = slow
+    assert next(llm._iter_providers("default"))[0] == slow
+    config["routing"]["default"] = "deepseek.chat"
+    image = {"type": "image_url", "image_url": {"url": "data:image/png;base64,TEST"}}
+    messages = [{"role": "user", "content": [{"type": "text", "text": "识图"}, image]}]
+    with patch.object(llm, "_chat_sync", side_effect=[TimeoutError(), "识图成功"]) as call:
+        assert await llm.chat_vision(messages) == "识图成功"
+        assert call.call_args.args[0] is client
+    config["routing"]["default"] = route
+    config["routing"]["fallback_chain"] = [route]
+    tools = [{"function": {"name": "food.search", "parameters": {"type": "object"}}}]
+    deepseek = Mock(base_url="https://api.deepseek.com/v1")
+    create = deepseek.chat.completions.create
+    fn = SimpleNamespace(name="food__search")
+    create.return_value.choices = [SimpleNamespace(message=SimpleNamespace(
+        content=None, tool_calls=[SimpleNamespace(function=fn)]))]
+    previous = {"role": "assistant", "tool_calls": [{"function": {"name": "food.search"}}]}
+    llm._complete(deepseek, model="deepseek-chat", tools=tools, messages=[previous])
+    sent = create.call_args.kwargs
+    assert sent["tools"][0]["function"]["name"] == "food__search"
+    assert sent["messages"][0]["tool_calls"][0]["function"]["name"] == "food__search"
+    assert fn.name == tools[0]["function"]["name"] == "food.search"
+    assert previous["tool_calls"][0]["function"]["name"] == "food.search"
+    messages.insert(0, {"role": "system", "content": "助手"})
+    body, aliases = make_payload("claude-sonnet-4-6", messages, tools, 200, 0.1)
+    assert body["system"] == "助手" and aliases["food__search"] == "food.search"
+    assert body["messages"][0]["content"][1]["source"]["data"] == "TEST"
+    with patch("llm.claude.requests.post") as post, patch("llm.llm._log_usage"):
+        response = post.return_value
+        response.status_code = 200
+        response.json.return_value = {"content": [
+            {"type": "tool_use", "id": "id1", "name": "food__search", "input": {"q": "苹果"}}]}
+        reply = await llm.chat_with_tools(messages, tools)
+        assert reply.tool_calls[0].function.name == "food.search"
+        assert post.call_args.args[0] == "https://www.yyapi.cloud/v1/messages"
+        messages.extend([
+            {"role": "assistant", "content": "", "tool_calls": [
+                {"id": "id1", "function": {"name": "food.search", "arguments": "{}"}}]},
+            {"role": "tool", "tool_call_id": "id1", "content": "苹果"}])
+        response.json.return_value = {"content": [{"type": "text", "text": "完成"}]}
+        assert await llm.chat(messages) == "完成"
+        turns = post.call_args.kwargs["json"]["messages"]
+        assert turns[-1]["content"][0]["tool_use_id"] == "id1"
+        assert turns[-2]["content"][0]["name"] == "food__search"
+        empty = {"content": [], "stop_reason": "end_turn", "usage": {"input_tokens": 11}}
+        post.reset_mock()
+        response.json.side_effect = [empty, {"content": [{"type": "text", "text": "苹果"}],
+                                             "usage": {"input_tokens": 13, "output_tokens": 2}}]
+        result = llm._complete(client, model="claude-sonnet-4-6", messages=messages,
+                               tools=tools, max_tokens=200, temperature=0.1)
+        assert result.choices[0].message.content == "苹果" and result.usage.total_tokens == 26
+        assert post.call_count == 2 and post.call_args_list[0] == post.call_args_list[1]
+        post.reset_mock()
+        response.json.side_effect = None
+        response.json.return_value = empty
+        assert await llm.chat(messages) == ""
+        assert post.call_count == 2
 
 
 def test_startup():
@@ -130,7 +220,33 @@ def test_startup():
         assert b._sync_model_pool() and b.llm._resolve()[0] == "deepseek.official.deepseek-chat"
 
 
+async def test_space_progress():
+    from core.progress_reporter import report_stage
+    b = _new_bot()
+    b.progress.FIRST_DELAY = b.progress.INTERVAL = 0.01
+    async def read(stage):
+        report_stage(stage)
+        await asyncio.sleep(0.05)
+        return stage
+    await asyncio.gather(*(b.progress.with_progress("开始", read(stage), uid, None, "web")
+                           for uid, stage in [(1, "读取个人页"), (2, "检查好友圈")]))
+    assert len(b.sent) == 2
+    for channel, uid, group, message in b.sent:
+        assert channel == "web" and message.endswith({1: "读取个人页", 2: "检查好友圈"}[uid])
+    b._ensure_qzone_browser = AsyncMock(return_value=SimpleNamespace(get_feeds=AsyncMock(return_value=[])))
+    result = await b.command_handler.handle(123, "#我的空间", None)
+    assert "无法判断" in result
+    b._ensure_qzone_browser.return_value.get_feeds.assert_awaited_once_with(
+        20, target_uin="123", mode="target")
+
+
 def test_feeds_and_models():
+    rows = [{"uin": 1, "tid": "a", "pic": [{}], "created_time": 100},
+            {"uin": 2, "tid": "b", "content": "其他作者"},
+            {"uin": "1", "tid": "c", "rt_con": {"content": "原文"}, "created_time": 200}]
+    items = QZoneBrowser._personal_entries(rows + rows, "1")
+    assert [i["_display_text"] for i in items] == ["[转发] 原文", "[图片]"]
+
     browser = QZoneBrowser.__new__(QZoneBrowser)
     for payload in [{"data": {"main": {"feeds": [{"id": 1}]}}}, {"data": {"list": [{"id": 1}]}},
                     [{"id": 1}], {"msglist": [{"id": 1}]}]:
@@ -149,8 +265,10 @@ def test_feeds_and_models():
 
 
 if __name__ == "__main__":
+    asyncio.run(test_space_progress())
     asyncio.run(test_planner())
     asyncio.run(test_media_and_search())
+    asyncio.run(test_native_routes())
     test_startup()
     test_feeds_and_models()
     print("任务、识图、资讯、搜索、监控、动态与路由回归通过")

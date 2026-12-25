@@ -3,8 +3,8 @@
 - mso 的 config/models.yaml 是唯一真源 (网页/QQ 命令增删改都落在它上面)
 - 每个 (provider, group, model) 生成一个池条目, 条目名 = 三段 ref "prov.group.model"
 - key 从 mso 项目 .env 读 (KEY_*), 缺 key 的分组跳过
-- routing.default 指向保底模型, fallback_chain = 全部清单序 (保底开头)
-- vision / embedding 等专用 provider 不在清单管辖内, 仍走 config.yaml
+- routing.default 提供未匹配本地偏好时的保底模型, fallback_chain = 全部清单序 (保底开头)
+- embedding 等专用 provider 不在清单管辖内, 仍走 config.yaml
 """
 import json
 import logging
@@ -75,8 +75,13 @@ def build_llm_pool(mso_root: Path | str = DEFAULT_MSO_ROOT) -> Tuple[Dict[str, D
                 ref = f"{p.get('name')}.{g.get('name')}.{name}"
                 caps = m.get("capabilities", []) if isinstance(m, dict) else []
                 tested = probes.get(f"{p.get('name')}/{g.get('name')}/{name}", {})
+                # 中转站的兼容接口探测结果不能覆盖原生协议的实测声明。
+                native = p.get("name", "").lower() == "yyapi" and name.startswith("claude-")
+                if native and caps:
+                    tested = {}
+                vision = "vision" in caps or (p.get("name") == "deepseek" and name == "deepseek-chat")
                 providers_spec[ref] = {
-                    "vision": tested.get("vision", {}).get("supported", "vision" in caps),
+                    "vision": tested.get("vision", {}).get("supported", vision),
                     "tool_use": tested.get("tool_use", {}).get("supported", True),
                     "base_url": base_url,
                     "api_key": api_key,

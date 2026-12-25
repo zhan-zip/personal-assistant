@@ -14,7 +14,7 @@ from core.message_processor import MessageProcessor
 from core.commands import CommandHandler
 from core.event_handler import EventHandler
 from core.progress_reporter import ProgressReporter
-from profile.profile import ProfileManager
+from qq_profile.profile import ProfileManager
 from protocols.base import Message
 
 
@@ -52,7 +52,6 @@ def _new_bot():
     b.proactive_cache = {}
     b.current_nickname = None
     b.current_signature = None
-    b.vision_client = None
     b.persona_cache = None
     b.persona_mtime = 0.0
     b._cleared_facts = []

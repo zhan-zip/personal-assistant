@@ -7,6 +7,7 @@ import asyncio
 import json
 import logging
 import re
+from qzone.details import RecentFeeds, detail as describe_feed
 from datetime import datetime, timezone, timedelta
 from typing import TYPE_CHECKING, Optional
 
@@ -23,6 +24,7 @@ class CommandHandler:
 
     def __init__(self, bot: "QQBot"):
         self.bot = bot
+        self.recent = RecentFeeds()
 
     # ── 入口分发 ──────────────────────────────────────
     async def handle(self, user_id: int, raw_message: str, group_id: Optional[int] = None) -> Optional[str]:
@@ -76,7 +78,7 @@ class CommandHandler:
             return await self._query_user(message)
 
         if message.startswith("#动态详情") or message.startswith("#查看动态") or message.startswith("#qzone_detail"):
-            return await self._qzone_detail(message)
+            return await self._qzone_detail(message, user_id, group_id)
 
         # ── 时间/搜索/视觉/抓取/QZone ──
         if message.startswith("#时间") or message.startswith("#time"):
@@ -100,8 +102,14 @@ class CommandHandler:
         if message.startswith("#动态列表") or message.startswith("#qzone_feeds"):
             return await self.bot._handle_qzone_feeds(mode="self", user_id=user_id, group_id=group_id)
 
+        if message == "#我的空间":
+            if not str(user_id).isdigit():
+                return "请在 QQ 中使用 #我的空间。"
+            return await self.bot._handle_qzone_feeds(
+                target_uin=str(user_id), mode="target", user_id=user_id, group_id=group_id)
+
         # #空间 <QQ号> - 查看某个QQ号空间里他/她发的动态
-        if message.startswith("#空间") or message.startswith("#qq空间") or message.startswith("#QQ空间"):
+        if (message.startswith("#空间") and not message.startswith("#空间圈")) or message.startswith("#qq空间") or message.startswith("#QQ空间"):
             # 提取参数: 去掉前缀
             arg = ""
             for prefix in ("#qq空间", "#QQ空间", "#空间"):
@@ -148,10 +156,11 @@ class CommandHandler:
 
 【 QZone 动态 】
 #发动态 / #qzone <内容> — 发说说
-#动态列表 / #qzone_feeds — 看自己动态
+#我的空间 — 看你自己发布的说说
+#动态列表 / #qzone_feeds — 看机器人发布的说说
 #好友圈 / #空间圈 / #friend_circle — 好友圈
 #空间 / #qq空间 <QQ号> — 看某人空间
-#动态详情 / #查看动态 / #qzone_detail <id> — 动态详情
+#动态详情 <序号> — 最近列表的全文与配图解读
 #删动态 / #delete_feed — (已禁用)
 
 【 搜索 & 识图 】
@@ -242,7 +251,7 @@ class CommandHandler:
             return await self.bot._handle_qzone_publish(content, user_id)
         return "用法: #发动态 / #qzone <内容>"
 
-    async def _qzone_detail(self, message: str) -> str:
+    async def _qzone_detail(self, message: str, user_id, group_id) -> str:
         """#动态详情 / #查看动态 / #qzone_detail <id> - 查看某条QQ空间动态的完整内容"""
         for prefix in ("#动态详情", "#查看动态", "#qzone_detail"):
             if message.startswith(prefix):
@@ -251,7 +260,19 @@ class CommandHandler:
         else:
             fid = ""
         if not fid:
-            return "用法: #动态详情 <动态id>\n(先 #动态列表 获取 id)"
+            return "用法: #动态详情 <列表序号>，请先查 #我的空间 或 #好友圈。"
+        match = re.fullmatch(r"(\d{1,2})(?:\s+(\d{1,3}))?", fid)
+        if match:
+            number, start = int(match[1]), int(match[2] or 1)
+            entry = self.recent.lookup(user_id, group_id, number)
+            if not entry:
+                return "序号无效或列表已过期，请重新查询 #我的空间 或 #好友圈。"
+            result = await describe_feed(self.bot, entry, start)
+            if 1 <= start and start + 2 < len(entry.get("picture_urls") or []):
+                result += f"\n继续识图请发 #动态详情 {number} {start + 3}"
+            return result
+        if not re.fullmatch(r"[a-zA-Z0-9_-]+", fid):
+            return "用法: #动态详情 <序号> [起始图号]"
         # 未启动 → 后台自动启动, 告诉用户稍等
         if not self.bot.qzone_browser or not self.bot.qzone_browser._initialized:
             asyncio.create_task(self.bot._ensure_qzone_browser())
@@ -343,9 +364,9 @@ class CommandHandler:
             out += f"\n简介: {long_nick[:120]}"
 
         # 视觉识别头像 (用 vision 描述头像图)
-        if self.bot.vision and self.bot.vision_client:
+        if self.bot.config.get("vision", {}).get("enabled"):
             try:
-                avatar_desc = await self.bot.vision.describe(avatar_url)
+                avatar_desc = await self.bot._call_vision(avatar_url)
                 if avatar_desc:
                     out += f"\n\n--- 头像视觉识别 ---\n{avatar_desc[:300]}"
             except Exception as e:
@@ -400,6 +421,9 @@ class CommandHandler:
         if not chain:
             return "模型池为空 (mso 清单无可用条目)"
         lines = ["模型池 (mso 清单生成):"]
-        lines += [f"{'▶' if r == default else ' '}{i}. {r}" for i, r in enumerate(chain)]
+        manual = routing.get("manual_only", [])
+        for i, ref in enumerate(chain):
+            suffix = "（仅手动）" if ref.split(".", 2)[-1] in manual else ""
+            lines.append(f"{'▶' if ref == default else ' '}{i}. {ref}{suffix}")
         lines.append("\n#模型 刷新 → 重新同步清单 | #模型 切换 <序号> → 换默认")
         return "\n".join(lines)

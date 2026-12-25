@@ -60,13 +60,12 @@ class FakeClient:
 CONFIG = {
     "providers": {
         "deepseek": {"models": {"chat": "deepseek-chat", "reasoner": "deepseek-reasoner"}},
-        "qwen": {"models": {"chat": "qwen-plus", "vision": "qwen-vl-max"}},
+        "backup": {"models": {"chat": "backup-plus"}},
     },
     "routing": {
         "default": "deepseek.chat",
         "reasoner": "deepseek.reasoner",
-        "vision": "qwen.vision",
-        "fallback_chain": ["deepseek", "qwen"],
+        "fallback_chain": ["deepseek", "backup"],
     },
 }
 
@@ -82,21 +81,21 @@ async def test_default_route():
 
 
 async def test_failover():
-    """主 provider 失败 → 自动切备用 qwen"""
+    """主 provider 失败 → 自动切备用 backup"""
     ds = FakeClient(fail=True)
-    qw = FakeClient(text="qwen 兜底回复")
-    llm = LLMClient({"deepseek": ds, "qwen": qw}, CONFIG)
+    fallback = FakeClient(text="backup 兜底回复")
+    llm = LLMClient({"deepseek": ds, "backup": fallback}, CONFIG)
     out = await llm.chat([{"role": "user", "content": "hi"}])
-    assert out == "qwen 兜底回复", f"应切到 qwen: {out!r}"
-    assert qw.calls == ["qwen-plus"]
+    assert out == "backup 兜底回复", f"应切到 backup: {out!r}"
+    assert fallback.calls == ["backup-plus"]
     print("Test 2 OK: 主失败自动切备用 (failover)")
 
 
 async def test_all_fail():
     """全部 provider 失败 → 返回空串"""
     ds = FakeClient(fail=True)
-    qw = FakeClient(fail=True)
-    llm = LLMClient({"deepseek": ds, "qwen": qw}, CONFIG)
+    fallback = FakeClient(fail=True)
+    llm = LLMClient({"deepseek": ds, "backup": fallback}, CONFIG)
     out = await llm.chat([{"role": "user", "content": "hi"}])
     assert out == ""
     print("Test 3 OK: 全部失败返回空串")
@@ -105,20 +104,20 @@ async def test_all_fail():
 async def test_task_type_routing():
     """不同 task_type 路由到不同 provider/model"""
     ds = FakeClient()
-    qw = FakeClient()
-    llm = LLMClient({"deepseek": ds, "qwen": qw}, CONFIG)
+    fallback = FakeClient()
+    llm = LLMClient({"deepseek": ds, "backup": fallback}, CONFIG)
     await llm.chat([{"role": "user", "content": "x"}])                    # default → deepseek-chat
-    await llm.chat([{"role": "user", "content": "x"}], task_type="vision")  # vision → qwen-vl-max
-    assert ds.calls == ["deepseek-chat"]
-    assert qw.calls == ["qwen-vl-max"]
+    await llm.chat([{"role": "user", "content": "x"}], task_type="reasoner")  # 推理路由
+    assert ds.calls == ["deepseek-chat", "deepseek-reasoner"]
+    assert fallback.calls == []
     print("Test 4 OK: task_type 路由")
 
 
 async def test_tools_failover():
     """chat_with_tools 同样走容灾, 主失败切备用, 全失败返回 None"""
     ds = FakeClient(fail=True)
-    qw = FakeClient(fail=True)
-    llm = LLMClient({"deepseek": ds, "qwen": qw}, CONFIG)
+    fallback = FakeClient(fail=True)
+    llm = LLMClient({"deepseek": ds, "backup": fallback}, CONFIG)
     r = await llm.chat_with_tools([{"role": "user", "content": "x"}], tools=[])
     assert r is None, "全失败 chat_with_tools 应返回 None"
     print("Test 5 OK: chat_with_tools 容灾 + 全失败返回 None")
